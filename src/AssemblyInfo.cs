@@ -2,6 +2,13 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("KOT Windows")]
 [assembly: AssemblyProduct("KOT Windows")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion(KOT.ReleaseInfo.FileVersion)]
+[assembly: AssemblyFileVersion(KOT.ReleaseInfo.FileVersion)]
+[assembly: AssemblyInformationalVersion(KOT.ReleaseInfo.Version)]
+
+namespace KOT {
+  internal static class ReleaseInfo {
+    public const string Version="1.0.0";
+    public const string FileVersion=Version+".0";
+  }
+}

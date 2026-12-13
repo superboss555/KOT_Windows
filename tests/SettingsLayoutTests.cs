@@ -49,6 +49,7 @@ namespace KOT {
 
     static void RunCases(Action<bool,string> check,string app,string temp,int[] dpi,string[] labels,Size[] sizes){
       using(var form=new MainForm(new Session(new ReadOnlyLook(),app,temp),app,false,true)){
+        check(form.Text=="KOT Windows v"+ReleaseInfo.Version,"release version is visible in the window title");
         form.Opacity=0;
         form.Show();
         Application.DoEvents();

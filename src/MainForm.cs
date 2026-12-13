@@ -71,7 +71,7 @@ namespace KOT {
       explorerFocus=null;startSkin=null;shellDecor=null;taskbarSkin=null;
 #endif
       selectedMode=session.Config.Mode;fixedLook=session.Config.Fixed;
-      Text="KOT Windows"; BackColor=Bg;ForeColor=Ink;Font=new Font("Segoe UI",10);
+      Text="KOT Windows v"+ReleaseInfo.Version; BackColor=Bg;ForeColor=Ink;Font=new Font("Segoe UI",10);
       StartPosition=FormStartPosition.Manual;AutoScaleMode=AutoScaleMode.None;ShowInTaskbar=true;
       FitWindow(Screen.FromPoint(Cursor.Position),true);
       if(startHidden)WindowState=FormWindowState.Minimized;

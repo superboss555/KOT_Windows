@@ -42,7 +42,8 @@ namespace KOT {
       if(String.IsNullOrEmpty(path)||!Path.IsPathRooted(path))return null;
       string absolutePath=Path.GetFullPath(path);
       string root=Path.GetFullPath(app);
-      foreach(string pack in new[]{"neon-v8","neon-v7","neon-v6","neon-v5","neon-v4","neon-v3","neon-v2","neon"}){
+      foreach(string pack in new[]{"neon-v8","neon-v7","neon-v6","neon-v5","neon-v4","neon-v3","neon-v2","neon","neon-public"}){
+        if(pack==ArtPack)continue;
         string folder=Path.Combine(root,"assets",pack);
         for(int i=0;i<Files.Length;i++){
           string oldRaw=Path.Combine(folder,Files[i]);

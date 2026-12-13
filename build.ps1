@@ -1,4 +1,4 @@
-param([switch]$Test,[switch]$Public,[string]$OutputDirectory=$PSScriptRoot)
+param([switch]$Test,[switch]$Public,[switch]$RequireGameArt,[string]$OutputDirectory=$PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $OutputDirectory -PathType Container)) { New-Item -Path $OutputDirectory -ItemType Directory | Out-Null }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -6,7 +6,9 @@ if (!(Test-Path -LiteralPath $csc)) { throw '.NET Framework compiler is missing.
 $out = Join-Path $OutputDirectory 'KOT Windows.exe'
 $icon = Join-Path $PSScriptRoot 'assets\kot.ico'
 $defines = @()
-if ($Public -or !(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets\neon-v9'))) { $defines += '/define:KOT_PUBLIC_RELEASE' }
+$gameArt = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets\neon-v9') -PathType Container
+if ($RequireGameArt -and ($Public -or !$gameArt)) { throw 'The release requires assets/neon-v9; generic artwork is not allowed.' }
+if ($Public -or !$gameArt) { $defines += '/define:KOT_PUBLIC_RELEASE' }
 $main = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' -File | ForEach-Object FullName)
 $refs = @('/r:System.dll','/r:System.Core.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Web.Extensions.dll','/r:Accessibility.dll')
 $wpf = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\WPF'
