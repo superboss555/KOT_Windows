@@ -148,7 +148,7 @@ namespace KOT {
       }finally{g.SmoothingMode=smoothing;}
     }
 
-    internal static void PaintV7(Graphics g,Rectangle area,Phase phase,double seconds,bool drawRing){
+    internal static void PaintV7(Graphics g,Rectangle area,Phase phase,double seconds,bool drawRing,Rectangle? viewport=null){
       if(area.Width<10||area.Height<10)return;
       var smoothing=g.SmoothingMode;
       var offset=g.PixelOffsetMode;
@@ -158,7 +158,7 @@ namespace KOT {
         using(var pen=new Pen(Color.White)){
           pen.StartCap=pen.EndCap=LineCap.Flat;
           pen.LineJoin=LineJoin.Bevel;
-          DrawTaperedTraces(g,area,pen,(int)phase,seconds,scale);
+          DrawTaperedTraces(g,area,viewport??area,pen,(int)phase,seconds,scale);
           if(drawRing)DrawConcentric(g,area,pen,(int)phase,seconds,scale);
         }
       }finally{g.SmoothingMode=smoothing;g.PixelOffsetMode=offset;}
@@ -210,12 +210,22 @@ namespace KOT {
     }
 
     // Сплошная трасса без круглых торцов; волна сужается и гаснет с обеих сторон.
-    static void DrawTaperedTraces(Graphics g,Rectangle a,Pen p,int pal,double t,float u){
+    static void DrawTaperedTraces(Graphics g,Rectangle composition,Rectangle viewport,Pen p,int pal,double t,float u){
+      // На узком экране линии идут над кругом и под ним, чтобы не пересекать кота.
+      bool vertical=viewport.Width<viewport.Height*1.38 && viewport!=composition;
+      float r=Math.Min(composition.Width,composition.Height)*.34f;
+      float center=composition.Top+composition.Height*.5f;
+      int top=Math.Max(1,(int)(center-r-viewport.Top)),bottom=Math.Max(1,(int)(viewport.Bottom-(center+r)));
       double period=t/3.75;
       float progress=(float)(period-Math.Floor(period));
       bool day=pal==(int)Phase.Day;
       for(int i=0;i<Traces.Length;i++){
         float[] path=Traces[i];
+        Rectangle a=viewport;
+        if(vertical){
+          bool upper=(i&1)==0;
+          a=new Rectangle(viewport.Left,upper?viewport.Top:viewport.Bottom-bottom,viewport.Width,upper?top:bottom);
+        }
         Color c=day?DaySignal[i]:Palette[pal,(i+1)%3];
         p.Color=Color.FromArgb(day?146:93,c);p.Width=(day?2.2f:1.55f)*u;
         var points=new[]{new PointF(X(a,path[0]),Y(a,path[1])),new PointF(X(a,path[2]),Y(a,path[3])),

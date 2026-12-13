@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.IO;
 using System.Windows.Forms;
@@ -16,10 +16,11 @@ namespace KOT {
     Thread thread;
     Control dispatcher;
     LiveDesktop desktop;
-    Job desired,active;
+    Job desired,active,lastService;
     bool queued,disposed;
     long nextOrder,doneOrder;
     public bool Active {get{lock(gate)return active!=null;}}
+    public long PaintedFrames {get{lock(gate)return desktop==null?0:desktop.PaintedFrames;}}
     public string ActivePath {get{lock(gate)return active==null?null:active.File;}}
     public bool RendersRing {get{lock(gate)return active!=null&&active.Ring;}}
     public bool Start(string file,Phase phase,bool show=true,bool drawRing=true){
@@ -53,7 +54,7 @@ namespace KOT {
       string path=WindowsLook.ReadDesktop().Path;
       if(String.IsNullOrEmpty(path))return;
       string now=Looks.ImagePath(app,phase);
-      if(PathMatches(path,now)||PathMatches(path,Looks.ApplyImagePath(app,phase))){
+      if(PathMatches(path,now)||WallpaperLayout.Matches(path,Looks.ApplyImagePath(app,phase))){
         job.File=now;
         return;
       }
@@ -98,26 +99,35 @@ namespace KOT {
       catch(InvalidOperationException){queued=false;}
     }
     void Run(){
+      IntPtr dpi=LiveDesktop.EnterDisplayDpiContext();
       try{
         using(var window=new Control())
         using(var renderer=new LiveDesktop())
         using(var loop=new ApplicationContext()){
           var handle=window.Handle;
           lock(gate){dispatcher=window;desktop=renderer;Schedule();}
-          Application.Run(loop);
+          // Explorer can rebuild its desktop window after SetWallpaper returns.
+          // Recover the requested scene on this STA without waiting for another user action.
+          using(var recovery=new System.Windows.Forms.Timer{Interval=600}){
+            recovery.Tick+=(sender,args)=>Recover();
+            recovery.Start();
+            Application.Run(loop);
+          }
         }
       }catch(Exception){}finally{
-        lock(gate){dispatcher=null;desktop=null;thread=null;active=null;queued=false;Monitor.PulseAll(gate);}
+        LiveDesktop.LeaveDisplayDpiContext(dpi);
+        lock(gate){dispatcher=null;desktop=null;thread=null;active=null;lastService=null;queued=false;Monitor.PulseAll(gate);}
       }
     }
     void Drain(){
       Job job;
       lock(gate){job=desired;desired=null;queued=false;}
       if(job==null)return;
+      lastService=job.Exit||job.Folder==null&&job.File==null?null:job;
       if(job.Exit){desktop.Stop();Application.ExitThread();return;}
       bool ok=false;
       try{
-        if(job.Folder!=null)Resolve(job);
+        if(job.Folder!=null){job.File=null;Resolve(job);}
         if(job.File==null)desktop.Stop();
         else ok=desktop.Start(job.File,job.Phase,job.Show,job.Ring);
       }catch(Exception){desktop.Stop();}
@@ -125,6 +135,17 @@ namespace KOT {
         if(!disposed&&(desired==null||Same(desired,job)))
           active=ok?job:null;
         doneOrder=Math.Max(doneOrder,job.Order);Monitor.PulseAll(gate);
+        Schedule();
+      }
+    }
+    void Recover(){
+      Job job=lastService;
+      if(job==null||job.File==null||desktop.Active)return;
+      lock(gate){
+        if(disposed||desired!=null||queued)return;
+        active=null;
+        desired=new Job{File=job.Folder==null?job.File:null,Folder=job.Folder,Phase=job.Phase,
+          Ring=job.Ring,Show=job.Show,Order=++nextOrder};
         Schedule();
       }
     }

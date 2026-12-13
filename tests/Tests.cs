@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -347,6 +347,12 @@ namespace KOT {
         Console.WriteLine("Native base return and round trip verified: "+restored);
         return 0;
       }
+      if(args.Length==1&&args[0]=="--settings-layout"){
+        Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+        SettingsLayoutTests.Run(Check);
+        Console.WriteLine("Settings layout: "+checks+" checks passed.");
+        return 0;
+      }
       if(args.Length==1&&args[0]=="--active-art-pack"){
         string artRoot=AppDomain.CurrentDomain.BaseDirectory;
         var path=WindowsLook.ReadDesktop().Path;
@@ -481,11 +487,14 @@ namespace KOT {
             SendMessage(firstHandle,0x112,new IntPtr(0xf120),IntPtr.Zero);Application.DoEvents();
             Check(form.Visible&&!IsIconic(firstHandle),"native Windows restore");
             SendMessage(firstHandle,0x112,new IntPtr(0xf060),IntPtr.Zero);Application.DoEvents();
-            Check(form.Visible&&IsIconic(firstHandle)&&form.Handle==firstHandle,"closing minimizes and preserves the native window");
-            SendMessage(firstHandle,0x112,new IntPtr(0xf120),IntPtr.Zero);Application.DoEvents();
-            Check(!IsIconic(firstHandle),"native restore after closing");
+            Check(!form.Visible&&!IsWindowVisible(firstHandle)&&form.Handle==firstHandle&&!form.IsDisposed,"closing hides the native window without exiting");
+            var tray=(NotifyIcon)typeof(MainForm).GetField("tray",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic).GetValue(form);
+            Check(tray.Visible,"tray icon remains available after closing");
+            tray.ContextMenuStrip.Items[0].PerformClick();Application.DoEvents();
+            Check(form.Visible&&IsWindowVisible(firstHandle)&&!IsIconic(firstHandle)&&form.ShowInTaskbar,"tray opens the same taskbar window");
             for(int cycle=0;cycle<3;cycle++){
-              form.Hide();
+              SendMessage(form.Handle,0x112,new IntPtr(0xf060),IntPtr.Zero);Application.DoEvents();
+              Check(!IsWindowVisible(form.Handle),"close hides the window again before shortcut reopen "+cycle);
               if(cycle==1)form.WindowState=FormWindowState.Minimized;
               if(cycle==2){
                 form.WindowState=FormWindowState.Normal;
@@ -500,7 +509,7 @@ namespace KOT {
                 Application.DoEvents();System.Threading.Thread.Sleep(10);
               }
               Check(form.Visible&&form.WindowState!=FormWindowState.Minimized,"reopen night form "+cycle);
-              Check(Screen.PrimaryScreen.WorkingArea.IntersectsWith(form.Bounds),"night window on screen "+cycle);
+              Check(Array.Exists(Screen.AllScreens,screen=>screen.WorkingArea.IntersectsWith(form.Bounds)),"night window on a connected screen "+cycle);
             }
             Check(reopenFake.Applies==1,"show request does not reapply wallpaper");
             form.ExitKOT();
@@ -616,6 +625,51 @@ namespace KOT {
         Console.WriteLine("Dynamic controls, apply and real phase changes: "+checks+" checks passed against a simulated Windows interface.");
         return 0;
       }
+      if(args.Length==2&&(args[0]=="--animation-transition-smoke"||args[0]=="--animation-transition-native")){
+        Application.EnableVisualStyles();
+        string folder=Path.GetFullPath(args[1]);
+        string root=Path.Combine(Path.GetTempPath(),"KOT-animation-test-"+Guid.NewGuid().ToString("N"));
+        bool real=args[0]=="--animation-transition-native";
+        var native=new WindowsLook();
+        var before=real?native.Capture():null;
+        IWindowsLook windows=real?(IWindowsLook)native:new Fake();
+        var now=new DateTimeOffset(2026,3,20,6,35,0,TimeSpan.FromHours(4));
+        var session=new Session(windows,folder,root);
+        try{
+          using(var form=new MainForm(session,folder,false,true,()=>now)){
+            form.ShowInTaskbar=false;form.Opacity=0;form.Show();Application.DoEvents();
+            Action<Phase,long> awaitAnimation=(p,frames)=>{
+              string expected=Looks.ImagePath(folder,p);
+              var wait=System.Diagnostics.Stopwatch.StartNew();
+              while(wait.ElapsedMilliseconds<5500&&
+                (!form.DesktopFrameActive||form.DesktopFramePath!=expected||form.DesktopPaintedFrames<frames+5)){
+                Application.DoEvents();System.Threading.Thread.Sleep(20);
+              }
+              Check(form.DesktopFrameActive&&form.DesktopFramePath==expected,"live scene follows applied phase "+p);
+              Check(form.DesktopPaintedFrames>=frames+5,"live scene paints successive frames "+p);
+              if(real)Check(WallpaperLayout.Matches(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,p)),"Windows wallpaper matches "+p);
+            };
+            foreach(var p in new[]{Phase.Night,Phase.Dusk}){
+              long frames=form.DesktopPaintedFrames;
+              form.SelectPreview(p);form.ApplySelectedLook();awaitAnimation(p,frames);
+            }
+            long dynamicFrames=form.DesktopPaintedFrames;
+            form.SelectSolarPreview(53.1959,50.1002);form.ApplySelectedLook();awaitAnimation(Phase.Dawn,dynamicFrames);
+            long solarFrames=form.DesktopPaintedFrames;
+            now=now.AddHours(3);form.TickCurrentLook();awaitAnimation(Phase.Day,solarFrames);
+            long staticFrames=form.DesktopPaintedFrames;
+            form.SelectPreview(Phase.Night);form.ApplySelectedLook();awaitAnimation(Phase.Night,staticFrames);
+            ((Button)form.Controls.Find("ModeBase",true)[0]).PerformClick();form.ApplySelectedLook();
+            Check(!form.DesktopFrameActive&&session.Config.Mode==Mode.Base,"base mode stops the live layer");
+            form.ExitKOT();
+          }
+        }finally{
+          if(real){native.Restore(before);Check(SameLook(before,native.Capture()),"Windows wallpaper/settings restored");}
+          if(Directory.Exists(root))Directory.Delete(root,true);
+        }
+        Console.WriteLine("Mode and phase animation with real desktop frames: "+checks+" checks passed.");
+        return 0;
+      }
       if(args.Length>0 && args[0]=="--layer-smoke"){
         using(var desktop=new LiveDesktop()){
           bool supported=desktop.Start(Looks.ImagePath(AppDomain.CurrentDomain.BaseDirectory,Phase.Night),Phase.Night,false);
@@ -720,6 +774,7 @@ namespace KOT {
         Reject(()=>opened.Select(Mode.Static,Phase.Day,false,0,0,day),"first app failure");
         Check(fake.Last==null&&fake.Restores==2&&!opened.HasBackup,"first failure restores original");
       }finally{Directory.Delete(temp,true);}
+      WallpaperLayoutTests.Run(Check);
       Console.WriteLine("Passed: "+checks);
       return 0;
     }

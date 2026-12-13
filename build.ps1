@@ -1,4 +1,4 @@
-﻿param([switch]$Test,[switch]$Public,[string]$OutputDirectory=$PSScriptRoot)
+param([switch]$Test,[switch]$Public,[string]$OutputDirectory=$PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $OutputDirectory -PathType Container)) { New-Item -Path $OutputDirectory -ItemType Directory | Out-Null }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -25,7 +25,7 @@ $refs += "/r:$($winmd.FullName)","/r:$($runtimeContract.FullName)","/r:$(Join-Pa
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
 if ($Test) {
     $testExe = Join-Path $OutputDirectory 'KOT.Tests.exe'
-    & $csc /nologo /optimize+ /platform:x64 /target:exe /main:KOT.Tests "/win32icon:$icon" "/out:$testExe" @defines @refs @main (Join-Path $PSScriptRoot 'tests\Tests.cs')
+    & $csc /nologo /optimize+ /platform:x64 /target:exe /main:KOT.Tests "/win32icon:$icon" "/out:$testExe" @defines @refs @main (Join-Path $PSScriptRoot 'tests\Tests.cs') (Join-Path $PSScriptRoot 'tests\WallpaperLayoutTests.cs') (Join-Path $PSScriptRoot 'tests\SettingsLayoutTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Test build failed.' }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }

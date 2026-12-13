@@ -73,14 +73,30 @@ namespace KOT {
         uint count=d.GetMonitorDevicePathCount();
         for(uint i=0;i<count;i++){
           string id=d.GetMonitorDevicePathAt(i);
-          string replacement=Looks.RefreshPath(app,d.GetWallpaper(id));
-          if(replacement!=null){
-            d.SetWallpaper(id,replacement);
-            if(!String.Equals(d.GetWallpaper(id),replacement,StringComparison.OrdinalIgnoreCase))
+          string current=d.GetWallpaper(id);
+          string replacement=Looks.RefreshPath(app,current);
+          Phase oldPhase;
+          if(replacement==null&&WallpaperLayout.TryCachedPhase(current,out oldPhase))
+            replacement=Looks.ApplyImagePath(app,oldPhase);
+          if(replacement==null&&!String.IsNullOrEmpty(current))
+            foreach(Phase phase in Enum.GetValues(typeof(Phase))){
+              string standard=Looks.ApplyImagePath(app,phase);
+              if(PathsEqual(current,standard)||PathsEqual(current,Looks.ImagePath(app,phase))){
+                replacement=standard;break;
+              }
+            }
+          if(replacement!=null&&File.Exists(replacement)){
+            replacement=WallpaperLayout.NativeFrame(replacement,MonitorSize(d,id));
+            if(!PathsEqual(current,replacement))d.SetWallpaper(id,replacement);
+            if(!PathsEqual(d.GetWallpaper(id),replacement))
               throw new IOException("Wallpaper update did not persist.");
           }
         }
       }finally{Marshal.ReleaseComObject(d);}
+    }
+    static Size MonitorSize(IDesktopWallpaper d,string id){
+      Rect rect;d.GetMonitorRECT(id,out rect);
+      return new Size(Math.Max(0,rect.Right-rect.Left),Math.Max(0,rect.Bottom-rect.Top));
     }
     static string PrimaryMonitor(IDesktopWallpaper d) {
       uint count=d.GetMonitorDevicePathCount();
@@ -135,7 +151,17 @@ namespace KOT {
     public void Apply(Phase p,string image) {
       var d=Open();
       try{
-        d.SetWallpaper(null,image);
+        uint count=d.GetMonitorDevicePathCount();
+        var targets=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        bool mixed=false;
+        for(uint i=0;i<count;i++){
+          string id=d.GetMonitorDevicePathAt(i);
+          string fitted=WallpaperLayout.NativeFrame(image,MonitorSize(d,id));
+          targets.Add(id,fitted);
+          mixed|=!PathsEqual(image,fitted);
+        }
+        if(!mixed)d.SetWallpaper(null,image);
+        else foreach(var pair in targets)d.SetWallpaper(pair.Key,pair.Value);
         if(d.GetPosition()!=4)d.SetPosition(4); // Fill
       }finally{Marshal.ReleaseComObject(d);}
 #if KOT_SHELL_STYLE

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -150,7 +150,7 @@ namespace KOT {
       if(Config.Mode!=Mode.Dynamic||!HasBackup||String.IsNullOrEmpty(path))return;
       var phase=Current(now);
       if(String.Equals(path,Looks.ImagePath(app,phase),StringComparison.OrdinalIgnoreCase)||
-         String.Equals(path,Looks.ApplyImagePath(app,phase),StringComparison.OrdinalIgnoreCase))Applied=phase;
+         WallpaperLayout.Matches(path,Looks.ApplyImagePath(app,phase)))Applied=phase;
     }
     public void Tick(DateTimeOffset now) {
       if(Config.Mode!=Mode.Dynamic) return;

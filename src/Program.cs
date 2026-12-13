@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -13,6 +13,8 @@ namespace KOT {
         catch(Exception){Environment.ExitCode=1;}
         return;
       }
+      try{if(!SetProcessDpiAwarenessContext(new IntPtr(-4)))SetProcessDpiAwarenessContext(new IntPtr(-3));}
+      catch(EntryPointNotFoundException){}
       bool tray=args.Length>0&&args[0]=="--tray";
       bool first;
       using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\KOT.Windows.Show"))
@@ -49,6 +51,7 @@ namespace KOT {
         }
       }
     }
+    [DllImport("user32.dll")]static extern bool SetProcessDpiAwarenessContext(IntPtr awareness);
     [DllImport("user32.dll")]static extern bool AllowSetForegroundWindow(int processId);
   }
 

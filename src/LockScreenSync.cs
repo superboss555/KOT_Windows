@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -19,7 +19,7 @@ namespace KOT {
 
     internal void ObserveStaticStartup(string app,string desktop){
       foreach(Phase phase in Enum.GetValues(typeof(Phase))){
-        if(Same(desktop,Looks.ApplyImagePath(app,phase))||Same(desktop,Looks.ImagePath(app,phase))){
+        if(WallpaperLayout.Matches(desktop,Looks.ApplyImagePath(app,phase))||Same(desktop,Looks.ImagePath(app,phase))){
           Observe(Mode.Static,phase,app);return;
         }
       }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
@@ -17,12 +17,15 @@ namespace KOT {
     public void Mark(bool selected){if(picked!=selected){picked=selected;Invalidate();}}
     protected override void OnPaint(PaintEventArgs e){
       var g=e.Graphics;g.Clear(picked?Color.FromArgb(51,36,77):MainForm.Panel);
+      if(Width<4||Height<4)return;
+      int side=Math.Max(7,Font.Height*3/4),lineHeight=Font.Height+2;
+      int top=Math.Max(2,(Height-2*lineHeight)/2);
       using(var p=new Pen(picked?MainForm.Violet:Color.FromArgb(64,49,91),picked?2:1))
         g.DrawRectangle(p,1,1,Width-3,Height-3);
       using(var t=new Font(Font,FontStyle.Bold)){
-        TextRenderer.DrawText(g,title,t,new Rectangle(14,6,Width-28,24),MainForm.Ink,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g,title,t,new Rectangle(side,top,Math.Max(1,Width-2*side),lineHeight),MainForm.Ink,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
       }
-      TextRenderer.DrawText(g,summary,Font,new Rectangle(14,30,Width-28,21),MainForm.Muted,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
+      TextRenderer.DrawText(g,summary,Font,new Rectangle(side,top+lineHeight,Math.Max(1,Width-2*side),lineHeight),MainForm.Muted,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
       if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10),MainForm.Acid,MainForm.Panel);
     }
   }
@@ -45,6 +48,7 @@ namespace KOT {
     protected override void OnPaint(PaintEventArgs e){
       var g=e.Graphics;
       g.Clear(MainForm.Panel);
+      if(Width<4||Height<4)return;
       if(thumb!=null){
         g.InterpolationMode=InterpolationMode.HighQualityBicubic;
         int h=(int)(Width*(double)thumb.Height/thumb.Width);
@@ -52,7 +56,7 @@ namespace KOT {
         else {int w=(int)(Height*(double)thumb.Width/thumb.Height);g.DrawImage(thumb,new Rectangle((Width-w)/2,0,w,Height));}
       }
       if(!usable&&!picked)using(var veil=new SolidBrush(Color.FromArgb(120,13,11,25)))g.FillRectangle(veil,ClientRectangle);
-      int bar=27;
+      int bar=Math.Min(Height,Math.Max(22,Font.Height+7));
       using(var fill=new SolidBrush(Color.FromArgb(227,12,9,24)))g.FillRectangle(fill,0,Height-bar,Width,bar);
       TextRenderer.DrawText(g,Text,Font,new Rectangle(7,Height-bar,Width-14,bar),picked?MainForm.Ink:MainForm.Muted,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.EndEllipsis);
       using(var border=new Pen(picked?Looks.Accents[(int)phase]:Color.FromArgb(89,64,124),picked?3:1))
@@ -65,6 +69,7 @@ namespace KOT {
   sealed class ViewCard:Panel {
     readonly PictureBox picture=new PictureBox();
     readonly Label note,kind;
+    readonly TableLayoutPanel sections;
     string imageKey;
     Phase? animated,stillRing;
     bool renderRing;
@@ -75,7 +80,7 @@ namespace KOT {
     public string WallpaperPath {get;private set;}
     public ViewCard(string section,Color accent){
       Dock=DockStyle.Fill;Margin=new Padding(3,0,3,0);Padding=new Padding(9,5,9,4);BackColor=MainForm.Panel;
-      var table=new TableLayoutPanel{Dock=DockStyle.Fill,RowCount=4,ColumnCount=1,Margin=new Padding(0),BackColor=MainForm.Panel};
+      var table=sections=new TableLayoutPanel{Dock=DockStyle.Fill,RowCount=4,ColumnCount=1,Margin=new Padding(0),BackColor=MainForm.Panel};
       table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
       table.RowStyles.Add(new RowStyle(SizeType.Absolute,25));
       table.RowStyles.Add(new RowStyle(SizeType.Percent,100));
@@ -88,6 +93,13 @@ namespace KOT {
       kind=MainForm.LabelFor("",MainForm.Ink);kind.Font=new Font("Segoe UI",10,FontStyle.Bold);kind.AutoEllipsis=true;table.Controls.Add(kind,0,2);
       note=MainForm.LabelFor("",MainForm.Muted);note.Font=new Font("Segoe UI",9);note.AutoEllipsis=true;table.Controls.Add(note,0,3);
       Controls.Add(table);
+    }
+    public void PrepareTypography(int dpi){
+      float scale=dpi/96f;
+      Padding=new Padding((int)(9*scale),(int)(5*scale),(int)(9*scale),(int)(4*scale));
+      sections.RowStyles[0].Height=(int)Math.Ceiling(25*scale);
+      sections.RowStyles[2].Height=(int)Math.Ceiling(26*scale);
+      sections.RowStyles[3].Height=(int)Math.Ceiling(20*scale);
     }
     public void Animate(Phase? p,bool ring=false,Phase? still=null){
       if(animated!=p||renderRing!=ring||stillRing!=still){animated=p;renderRing=ring;stillRing=still;picture.Invalidate();}

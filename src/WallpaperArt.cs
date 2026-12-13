@@ -72,19 +72,22 @@ namespace KOT {
 
   internal sealed class WallpaperFrame:IDisposable {
     readonly Bitmap background,foreground;
-    readonly Rectangle canvas;
+    readonly Rectangle canvas,viewport;
     readonly Point foregroundOrigin;
     readonly bool v7;
     readonly NeonPulse.StarPoint[] stars;
 
     // Масштабируем слои один раз. На каждом кадре смешивается только область силуэта.
-    public WallpaperFrame(WallpaperArt art,Size view,Rectangle canvas,Color outside){
-      this.canvas=canvas;v7=art.UsesV7Motion;stars=art.PaintedStars;
+    public WallpaperFrame(WallpaperArt art,Size view,Color outside)
+      :this(art,view,WallpaperLayout.Canvas(art.Size,view),outside,true){}
+    public WallpaperFrame(WallpaperArt art,Size view,Rectangle canvas,Color outside)
+      :this(art,view,canvas,outside,false){}
+    private WallpaperFrame(WallpaperArt art,Size view,Rectangle canvas,Color outside,bool adaptive){
+      this.canvas=canvas;viewport=adaptive?new Rectangle(Point.Empty,view):canvas;v7=art.UsesV7Motion;stars=art.PaintedStars;
       background=new Bitmap(view.Width,view.Height,PixelFormat.Format32bppPArgb);
       try{
         using(var g=Graphics.FromImage(background)){
-          g.Clear(outside);g.InterpolationMode=InterpolationMode.HighQualityBicubic;
-          g.DrawImage(art.Background,canvas);
+          g.Clear(outside);WallpaperLayout.PaintBase(g,art.Background,view,canvas,adaptive);
         }
         if(art.Foreground==null)return;
         int radius=(int)Math.Ceiling(Math.Min(canvas.Width,canvas.Height)*.32);
@@ -113,7 +116,7 @@ namespace KOT {
       }
       if(!phase.HasValue)return;
       if(moving){
-        if(v7)NeonPulse.PaintV7(g,canvas,phase.Value,elapsed,drawRing);
+        if(v7)NeonPulse.PaintV7(g,canvas,phase.Value,elapsed,drawRing,viewport);
         else NeonPulse.Paint(g,canvas,phase.Value,elapsed,drawRing);
       }
       else if(drawRing){
