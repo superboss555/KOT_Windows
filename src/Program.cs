@@ -1,0 +1,74 @@
+﻿using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace KOT {
+  static class Program {
+    [STAThread] static void Main(string[] args) {
+      if(args.Length==1&&args[0]=="--refresh-art"){
+        try{WindowsLook.RefreshArt(AppDomain.CurrentDomain.BaseDirectory);}
+        catch(Exception){Environment.ExitCode=1;}
+        return;
+      }
+      bool tray=args.Length>0&&args[0]=="--tray";
+      bool first;
+      using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\KOT.Windows.Show"))
+      using(var instance=new Mutex(true,@"Local\KOT.Windows.Theme",out first)){
+        if(!first){
+          // Ярлык просит уже работающий экземпляр показать окно, не создавая второй процесс обоев.
+          if(!tray){GrantForeground();signal.Set();}
+          return;
+        }
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        try{
+          string folder=AppDomain.CurrentDomain.BaseDirectory;
+          string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"KOT Windows");
+          using(var form=new MainForm(new Session(new WindowsLook(),folder,data),folder,tray))
+          using(var stop=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\KOT.Windows.Stop."+Process.GetCurrentProcess().Id))
+          using(new ReopenWindowSignal(signal,form))
+          using(new WindowSignal(stop,form,form.ExitKOT)){
+            Application.Run(form);
+          }
+        }catch(Exception e){MessageBox.Show(e.Message,"KOT Windows",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+      }
+    }
+    static void GrantForeground(){
+      using(var self=Process.GetCurrentProcess())
+      foreach(var other in Process.GetProcessesByName(self.ProcessName)){
+        using(other){
+          if(other.Id==self.Id)continue;
+          try{
+            if(other.SessionId==self.SessionId&&String.Equals(other.MainModule.FileName,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase))
+              AllowSetForegroundWindow(other.Id);
+          }catch(System.ComponentModel.Win32Exception){}
+          catch(InvalidOperationException){}
+        }
+      }
+    }
+    [DllImport("user32.dll")]static extern bool AllowSetForegroundWindow(int processId);
+  }
+
+  internal sealed class ReopenWindowSignal:IDisposable {
+    readonly WindowSignal listener;
+    public ReopenWindowSignal(EventWaitHandle signal,MainForm form){listener=new WindowSignal(signal,form,form.OpenWindow);}
+    public void Dispose(){listener.Dispose();}
+  }
+  internal sealed class WindowSignal:IDisposable {
+    readonly RegisteredWaitHandle listener;
+    readonly Control dispatcher=new Control();
+    public WindowSignal(EventWaitHandle signal,MainForm form,Action onRequest){
+      // Свой дескриптор живёт независимо от окна: смена системного стиля может пересоздать форму.
+      var handle=dispatcher.Handle;
+      listener=ThreadPool.RegisterWaitForSingleObject(signal,(state,timedOut)=>{
+        if(dispatcher.IsDisposed||form.IsDisposed)return;
+        try{dispatcher.BeginInvoke(onRequest);}
+        catch(InvalidOperationException){}
+      },null,Timeout.Infinite,false);
+    }
+    public void Dispose(){listener.Unregister(null);dispatcher.Dispose();}
+  }
+}

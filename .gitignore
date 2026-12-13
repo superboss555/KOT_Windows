@@ -1,0 +1,17 @@
+*.exe
+*.dll
+*.pdb
+*.zip
+*.user
+*.log
+.env*
+settings.json
+original.json
+.vs/
+bin/
+obj/
+dist/
+__pycache__/
+/assets/*
+!/assets/kot.ico
+!/assets/neon-public/

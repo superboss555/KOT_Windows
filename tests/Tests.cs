@@ -1,0 +1,727 @@
+﻿using System;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Collections.Generic;
+using System.Windows.Forms;
+
+namespace KOT {
+  static class Tests {
+    sealed class Fake:IWindowsLook {
+      public int Captures,Applies,Restores;
+      public Phase? Last;
+      public bool FailNext,FailRestore;
+      public Original Capture(){
+        Captures++;return new Original{Position=3,Color=42,Enabled=true,Monitors=new List<MonitorState>(),Registry=new List<SavedValue>()};
+      }
+      public void Apply(Phase p,string image){Applies++;if(FailNext){FailNext=false;throw new IOException("Test");}Last=p;}
+      public void Restore(Original before){if(FailRestore)throw new IOException("Mock restore failure");Check(before.Color==42 && before.Position==3,"snapshot retained");Restores++;Last=null;}
+    }
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window,int command);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window,int index);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
+    static bool SameLook(Original expected,Original actual){
+      if(expected.Color!=actual.Color||expected.Position!=actual.Position||expected.Enabled!=actual.Enabled||
+         expected.Monitors.Count!=actual.Monitors.Count||expected.Registry.Count!=actual.Registry.Count)return false;
+      foreach(var monitor in expected.Monitors)
+        if(!actual.Monitors.Exists(m=>m.Id==monitor.Id&&String.Equals(m.Wallpaper,monitor.Wallpaper,StringComparison.OrdinalIgnoreCase)))return false;
+      foreach(var value in expected.Registry)
+        if(!actual.Registry.Exists(v=>v.Key==value.Key&&v.Name==value.Name&&v.Kind==value.Kind&&v.Data==value.Data))return false;
+      return true;
+    }
+    static bool SameRegistry(Original a,Original b){
+      return a.Registry.Count==b.Registry.Count&&a.Registry.TrueForAll(v=>
+        b.Registry.Exists(x=>x.Key==v.Key&&x.Name==v.Name&&x.Kind==v.Kind&&x.Data==v.Data));
+    }
+    static int checks;
+    [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr window,int mode);
+    static void Check(bool ok,string name){if(!ok)throw new Exception(name);checks++;}
+    static void Reject(Action a,string name) {
+      try{a();}catch(Exception){checks++;return;}throw new Exception(name);
+    }
+    [STAThread] static int Main(string[] args) {
+      if(args.Length==3&&args[0]=="--window-state"){
+        using(var process=System.Diagnostics.Process.GetProcessById(Int32.Parse(args[1]))){
+          var handle=process.MainWindowHandle;
+          bool expected=args[2]=="minimized";
+          Check(handle!=IntPtr.Zero&&IsWindowVisible(handle),"installed app retains a visible top-level shell window");
+          Check(GetWindow(handle,4)==IntPtr.Zero&&(GetWindowLong(handle,-20)&0x40000)!=0,"installed shell window has its own taskbar entry");
+          Check(IsIconic(handle)==expected,"installed window has expected state "+args[2]);
+          Console.WriteLine("Installed PID {0}: hwnd {1}, {2}.",process.Id,handle,args[2]);
+        }
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--lock-solar-cycle"){
+        string lockTestRoot=Path.GetFullPath(args[1]);
+        string original=LockScreenSync.ReadImage();
+        if(String.IsNullOrEmpty(original)||!File.Exists(original))throw new IOException("No restorable current lock image.");
+        var noon=new DateTimeOffset(2026,12,12,12,0,0,TimeSpan.FromHours(4));
+        try{
+          using(var sync=new LockScreenSync()){
+            foreach(Phase testPhase in new[]{Phase.Dawn,Phase.Day,Phase.Dusk,Phase.Night}){
+              DateTimeOffset sample=noon.AddHours(-12);
+              for(int i=0;i<288&&Sun.At(sample,53.1959,50.1002)!=testPhase;i++)sample=sample.AddMinutes(5);
+              Phase requested=Sun.At(sample,53.1959,50.1002);
+              Check(requested==testPhase,"solar phase found "+testPhase);
+              string image=LockScreenSync.ImagePath(lockTestRoot,requested);
+              Check(!String.Equals(image,Looks.ApplyImagePath(lockTestRoot,requested),StringComparison.OrdinalIgnoreCase),"lock image is separate from desktop "+requested);
+              using(var frame=Image.FromFile(image))Check(frame.Width==2560&&frame.Height==1440,"lock artwork dimensions "+requested);
+              var watch=System.Diagnostics.Stopwatch.StartNew();
+              do{
+                sync.Observe(Mode.Dynamic,requested,lockTestRoot);
+                if(String.Equals(LockScreenSync.ReadImage(),image,StringComparison.OrdinalIgnoreCase))break;
+                System.Threading.Thread.Sleep(50);
+              }while(watch.ElapsedMilliseconds<15000);
+              Check(String.Equals(LockScreenSync.ReadImage(),image,StringComparison.OrdinalIgnoreCase),"Windows lock screen "+requested);
+              Console.WriteLine("Verified "+requested);
+            }
+            string duskLockImage=LockScreenSync.ImagePath(lockTestRoot,Phase.Dusk);
+            sync.ObserveStaticStartup(lockTestRoot,Looks.ApplyImagePath(lockTestRoot,Phase.Dusk));
+            var timer=System.Diagnostics.Stopwatch.StartNew();
+            while(timer.ElapsedMilliseconds<15000&&!String.Equals(LockScreenSync.ReadImage(),duskLockImage,StringComparison.OrdinalIgnoreCase)){
+              System.Threading.Thread.Sleep(50);sync.Poll();
+            }
+            Check(String.Equals(LockScreenSync.ReadImage(),duskLockImage,StringComparison.OrdinalIgnoreCase),"static wallpaper also uses matching lock artwork");
+            sync.Observe(Mode.Base,Phase.Day,lockTestRoot);
+            System.Threading.Thread.Sleep(250);sync.Poll();
+            Check(String.Equals(LockScreenSync.ReadImage(),duskLockImage,StringComparison.OrdinalIgnoreCase),"base does not change the lock screen");
+          }
+        }finally{
+          using(var timeout=new System.Threading.CancellationTokenSource(12000))
+            LockScreenSync.SetImage(original,timeout.Token).GetAwaiter().GetResult();
+          Check(String.Equals(LockScreenSync.ReadImage(),original,StringComparison.OrdinalIgnoreCase),"original lock screen restored");
+        }
+        Console.WriteLine("Native lock-screen solar sync passed: "+checks);
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--desktop-only-native"){
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string folder=Path.GetFullPath(args[1]);
+        string root=Path.Combine(Path.GetTempPath(),"KOT-desktop-tests-"+Guid.NewGuid().ToString("N"));
+        var native=new WindowsLook();var before=native.Capture();
+        try {
+          var session=new Session(native,folder,root);
+          var now=new DateTimeOffset(2026,12,12,12,0,0,TimeSpan.FromHours(4));
+          using(var form=new MainForm(session,folder,true,false,()=>now)) {
+            form.ShowInTaskbar=false;form.Opacity=0;form.Show();Application.DoEvents();
+            foreach(Phase phase in Enum.GetValues(typeof(Phase))) {
+              form.SelectPreview(phase);form.ApplySelectedLook();
+              var until=System.Diagnostics.Stopwatch.StartNew();
+              while(until.ElapsedMilliseconds<500&&!form.DesktopFrameActive){Application.DoEvents();System.Threading.Thread.Sleep(15);}
+              Check(session.Applied==phase,"form applied "+phase);
+              Check(String.Equals(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase),StringComparison.OrdinalIgnoreCase),"native wallpaper "+phase);
+              Check(SameRegistry(before,native.Capture()),"untouched shell values "+phase);
+              Check(!form.ShellStartShown&&!form.ShellTaskbarShown,"no shell decoration overlays "+phase);
+              Check(form.TransitionShown,"loading appears for manual wallpaper changes "+phase);
+              var loading=System.Diagnostics.Stopwatch.StartNew();
+              while(loading.ElapsedMilliseconds<6000&&form.TransitionShown){
+                Application.DoEvents();System.Threading.Thread.Sleep(20);
+              }
+              Check(!form.TransitionShown,"loading clears automatically "+phase);
+            }
+            form.ExitKOT();
+          }
+          session.Select(Mode.Dynamic,Phase.Day,true,53.1959,50.1002,now,true);
+          var first=session.Applied;
+          session.Tick(now.AddHours(12));
+          Check(first!=session.Applied&&session.Applied==Phase.Night,"dynamic mode changes wallpaper only");
+          Check(SameRegistry(before,native.Capture()),"dynamic leaves system theme alone");
+          session.Select(Mode.Base,Phase.Dawn,true,53.1959,50.1002,now);
+          Check(SameLook(before,native.Capture()),"base restores exact wall state without touching theme");
+        } finally {
+          native.Restore(before);
+          Check(SameLook(before,native.Capture()),"user state preserved");
+        }
+        Console.WriteLine("Desktop-only native: "+checks+" checks passed.");
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--shell-phase-cycle"){
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string folder=Path.GetFullPath(args[1]);
+        string root=Path.Combine(Path.GetTempPath(),"KOT-shell-cycle-"+Guid.NewGuid().ToString("N"));
+        var native=new WindowsLook();
+        var before=native.Capture();
+        try{
+          var manager=new Session(native,folder,root);
+          using(var form=new MainForm(manager,folder,true)){
+            form.ShowInTaskbar=false;form.Opacity=0;
+            form.Show();Application.DoEvents();
+            foreach(Phase phase in new[]{Phase.Dusk,Phase.Day,Phase.Dusk}){
+              form.SelectPreview(phase);
+              form.ApplySelectedLook();
+              Check(form.TransitionShown&&form.ShellReadyUnderCover,"both native decorations beneath loader in "+phase+": "+form.RevealStatus());
+              var t=System.Diagnostics.Stopwatch.StartNew();
+              while(t.ElapsedMilliseconds<6500){
+                Application.DoEvents();
+                if(!form.TransitionShown&&form.ShellStartShown&&form.ShellTaskbarShown)break;
+                System.Threading.Thread.Sleep(14);
+              }
+              Check(manager.Applied==phase&&manager.Config.Mode==Mode.Static,"native phase "+phase);
+              Check(form.ShellStartShown&&form.ShellTaskbarShown,"native Start button and taskbar still skinned in "+phase);
+              Check(String.Equals(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase),StringComparison.OrdinalIgnoreCase),"Windows shows the expected phase");
+              var stable=System.Diagnostics.Stopwatch.StartNew();
+              int frames=0;
+              while(stable.ElapsedMilliseconds<700){
+                Application.DoEvents();
+                Check(form.ShellStartShown&&form.ShellTaskbarShown,"decor stays ready after reveal "+phase);
+                frames++;System.Threading.Thread.Sleep(33);
+              }
+              Console.WriteLine("Native {0}: both layers ready before reveal and held for {1} sampled frames.",phase,frames);
+            }
+            form.ExitKOT();
+          }
+        }finally{
+          using(var curtain=BlackCurtain.Begin(4500,210,0)){
+            native.Restore(before);
+            Check(SameLook(before,native.Capture()),"user wallpaper and colors returned exactly");
+          }
+        }
+        Console.WriteLine("Native shell phase cycle: "+checks+" checks; original user settings restored.");
+        return 0;
+      }
+      if(args.Length==1&&args[0]=="--taskbar-probe"){Console.WriteLine(TaskbarSkin.Probe());return 0;}
+      if(args.Length==1&&args[0]=="--taskbar-live"){
+        using(var panel=new TaskbarSkin(null)){
+          panel.SetEnabled(true);
+          for(int i=0;i<9;i++){Application.DoEvents();System.Threading.Thread.Sleep(28);}
+          Check(panel.Shown,"overlay above real native taskbar");
+          Console.WriteLine(TaskbarSkin.Probe()+"; visible skin="+panel.Shown);
+          panel.SetEnabled(false);
+          Check(!panel.Shown,"disable restores unchanged native taskbar");
+        }
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--taskbar-art"){
+        var dims=new Size(840,74);
+        using(var image=new Bitmap(dims.Width,dims.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+          using(var g=Graphics.FromImage(image)){
+            TaskbarArt.PaintPanel(g,new Rectangle(Point.Empty,dims));
+            TaskbarArt.PaintButton(g,new Rectangle(48,4,74,65),true,false,false);
+            TaskbarArt.PaintButton(g,new Rectangle(160,4,74,65),false,true,true);
+            TaskbarArt.PaintButton(g,new Rectangle(272,4,74,65),false,false,true);
+          }
+          Check(image.GetPixel(85,37).ToArgb()!=image.GetPixel(197,37).ToArgb(),"active and hover fills differ");
+          using(var baseline=new Bitmap(dims.Width,dims.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+            using(var g=Graphics.FromImage(baseline))TaskbarArt.PaintPanel(g,new Rectangle(Point.Empty,dims));
+            Check(image.GetPixel(309,37).ToArgb()==baseline.GetPixel(309,37).ToArgb(),"running only leaves icon area the same");
+          }
+          Check(image.GetPixel(420,37).A<100,"native content remains visible");
+          using(var result=new Bitmap(dims.Width,dims.Height))
+          using(var g=Graphics.FromImage(result)){
+            g.Clear(Color.FromArgb(32,20,43));g.DrawImageUnscaled(image,0,0);
+            using(var font=new Font("Segoe UI",13,FontStyle.Bold)){
+              g.DrawString("Навели",font,Brushes.White,57,26);
+              g.DrawString("Активно",font,Brushes.White,166,26);
+              g.DrawString("Открыто",font,Brushes.White,276,26);
+            }
+            result.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);
+          }
+        }
+        Console.WriteLine("Chamfered taskbar state artwork: "+checks+" checks passed.");return 0;
+      }
+      if(args.Length==1&&args[0]=="--shell-decor-probe"){Console.WriteLine(ShellDecor.Probe());return 0;}
+      if(args.Length==2&&args[0]=="--shell-decor-art"){
+        using(var image=new Bitmap(840,480,System.Drawing.Imaging.PixelFormat.Format32bppPArgb)){
+          using(var g=Graphics.FromImage(image)){
+            ShellDecorArt.PaintItem(g,new Rectangle(32,50,337,67),false);
+            ShellDecorArt.PaintItem(g,new Rectangle(32,161,337,67),true);
+            ShellDecorArt.PaintPopup(g,new Rectangle(430,41,340,381),new Rectangle(436,160,320,39));
+          }
+          Check(image.GetPixel(200,80).A>0&&image.GetPixel(200,80).A<80,"hover tint preserves native text");
+          Check(image.GetPixel(200,190).A>image.GetPixel(200,80).A,"selected style differs from hover");
+          Check(image.GetPixel(530,178).A>image.GetPixel(530,90).A,"menu item receives stronger tint");
+          Check(image.GetPixel(10,50).A==0&&image.GetPixel(790,150).A==0,"overlay keeps pixels outside native bounds transparent");
+          using(var composed=new Bitmap(840,480))
+          using(var g=Graphics.FromImage(composed))
+          using(var cell=new SolidBrush(Color.FromArgb(31,26,45))){
+            g.Clear(Color.FromArgb(12,12,21));
+            g.FillRectangle(cell,new Rectangle(32,50,337,67));g.FillRectangle(cell,new Rectangle(32,161,337,67));
+            g.FillRectangle(cell,new Rectangle(430,41,340,381));
+            g.DrawImageUnscaled(image,0,0);
+            using(var font=new Font("Segoe UI",16,FontStyle.Regular)){
+              g.DrawString("Наведение на объект",font,Brushes.White,56,68);
+              g.DrawString("Выбранный объект",font,Brushes.White,56,179);
+              g.DrawString("Штатное меню Windows",font,Brushes.White,451,72);
+              g.DrawString("Открыть",font,Brushes.White,454,165);
+              g.DrawString("Другие действия",font,Brushes.White,454,236);
+            }
+            composed.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);
+          }
+        }
+        Console.WriteLine("Hover, selection and context appearance: "+checks+" checks passed.");
+        return 0;
+      }
+      if(args.Length==1&&args[0]=="--start-probe"){Console.WriteLine(StartSkin.Probe());return 0;}
+      if(args.Length==1&&args[0]=="--start-layer-smoke"){
+        using(var anchor=new StartSkin.OwnerAnchor())
+        using(var layer=new StartSkin.Layer(anchor.Handle)){
+          var r=new Rectangle(-9000,-9000,58,44);
+          Check(layer.Update(r,1,g=>StartSkinArt.PaintButton(g,new Rectangle(Point.Empty,r.Size),false,false)),"premultiplied layered icon uploads");
+          Check(GetWindow(layer.Handle,4)==anchor.Handle&&!IsWindowVisible(anchor.Handle),"ornament cannot be mistaken for the app main window");
+          ShowWindow(layer.Handle,0);
+          Check(!layer.Shown,"system can hide a decorative window outside KOT");
+          Check(layer.Update(r,1,g=>StartSkinArt.PaintButton(g,new Rectangle(Point.Empty,r.Size),false,false))&&layer.Shown,
+            "same geometry and state still restore a system-hidden overlay");
+          int ex=GetWindowLong(layer.Handle,-20);
+          Check((ex&0x080800a0)==0x080800a0,"layer stays nonactivating, click-through and out of taskbar");
+          layer.Hide();
+          Check(!layer.Shown,"overlay clears without touching native controls");
+        }
+        Console.WriteLine("Start skin per-pixel transparency and lifecycle: "+checks+" checks passed.");
+        Console.WriteLine(StartSkin.Probe());return 0;
+      }
+      if(args.Length==1&&args[0]=="--start-live"){
+        using(var skin=new StartSkin()){
+          skin.SetEnabled(true);
+          for(int i=0;i<7;i++){Application.DoEvents();System.Threading.Thread.Sleep(24);}
+          Check(skin.ButtonShown,"native button was located and skin displayed");
+          Console.WriteLine(StartSkin.Probe()+"; decorated button visible: "+skin.ButtonShown);
+          skin.SetEnabled(false);
+          Check(!skin.ButtonShown,"stock Start button was restored");
+        }
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--loading-preview"){
+        var dims=new Size(1280,720);
+        using(var scene=new LoadingScene(dims))
+        using(var before=new Bitmap(dims.Width,dims.Height))
+        using(var after=new Bitmap(dims.Width,dims.Height)){
+          using(var g=Graphics.FromImage(before))scene.Paint(g,.16);
+          using(var g=Graphics.FromImage(after))scene.Paint(g,.74);
+          int changed=0;
+          for(int y=0;y<dims.Height;y+=2)for(int x=0;x<dims.Width;x+=2)
+            if(before.GetPixel(x,y)!=after.GetPixel(x,y)){
+              Check(scene.BarArea.Contains(x,y),"animated changes stay inside progress track");
+              changed++;
+            }
+          Check(changed>100,"progress draws visibly different stages");
+          Check(after.GetPixel(12,12).GetBrightness()<.15f,"screen background stays dark");
+          after.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);
+        }
+        Check(BlackCurtain.ProgressFor(74,4000,2450)<1,"unfinished native step never fills progress");
+        Check(BlackCurtain.ProgressFor(100,2300,2450)==1,"finished stage can fill progress");
+        Check(BlackCurtain.RevealDeadline(200,40,2450,200,4500,true)==2490,"minimum duration uses first painted frame");
+        Check(BlackCurtain.RevealDeadline(400,40,2450,200,4500,false)==600,"failed transition is not held artificially");
+        Check(BlackCurtain.RevealDeadline(4450,40,2450,200,4500,true)==4500,"curtain still has bounded timeout");
+        Console.WriteLine("Loading look, stable background, milestones and duration verified.");return 0;
+      }
+      if(args.Length==1&&args[0]=="--loading-live"){
+        var time=System.Diagnostics.Stopwatch.StartNew();
+        var curtain=BlackCurtain.Begin(4500,200,2450);
+        using(curtain){
+          Check(curtain.IsCovering,"real loading overlay painted");
+          curtain.Report(40);curtain.Report(80);curtain.Complete();
+        }
+        while(curtain.IsCovering&&time.ElapsedMilliseconds<4800)System.Threading.Thread.Sleep(20);
+        Check(!curtain.IsCovering&&time.ElapsedMilliseconds>=2350&&time.ElapsedMilliseconds<=3200,"normal screen clears after around 2.5 seconds");
+        Console.WriteLine("Visible loading screen completed after "+time.ElapsedMilliseconds+" ms, no theme change.");return 0;
+      }
+      if(args.Length==1&&args[0]=="--curtain-smoke"){
+        BlackCurtain curtain=BlackCurtain.Begin(1500,220);
+        using(curtain)Check(curtain.IsCovering,"opaque nonactivating transition shown");
+        var time=System.Diagnostics.Stopwatch.StartNew();
+        while(curtain.IsCovering&&time.ElapsedMilliseconds<1700)System.Threading.Thread.Sleep(20);
+        Check(!curtain.IsCovering,"black transition automatically cleared");
+        Console.WriteLine("Live black curtain shown and cleared without changing wallpaper.");return 0;
+      }
+      if(args.Length==2&&args[0]=="--restore-native-roundtrip"){
+        var windows=new WindowsLook();
+        var snapshot=new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Original>(File.ReadAllText(args[1]));
+        var original=windows.Capture();
+        bool restored=false;
+        using(var curtain=BlackCurtain.Begin(4500,220)){
+          Check(curtain.IsCovering,"curtain must be visible before native test");
+          try{
+            windows.Restore(snapshot);
+            Check(SameLook(snapshot,windows.Capture()),"Windows reports original wallpaper and saved native colors");
+            restored=true;
+          }finally{
+            windows.Restore(original);
+            Check(SameLook(original,windows.Capture()),"active wallpaper and native colors returned exactly");
+          }
+        }
+        Console.WriteLine("Native base return and round trip verified: "+restored);
+        return 0;
+      }
+      if(args.Length==1&&args[0]=="--active-art-pack"){
+        string artRoot=AppDomain.CurrentDomain.BaseDirectory;
+        var path=WindowsLook.ReadDesktop().Path;
+        var current=false;
+        foreach(Phase phase in Enum.GetValues(typeof(Phase)))
+          if(String.Equals(path,Looks.ApplyImagePath(artRoot,phase),StringComparison.OrdinalIgnoreCase)||
+             String.Equals(path,Looks.ImagePath(artRoot,phase),StringComparison.OrdinalIgnoreCase)){
+            Console.WriteLine("Active KOT wallpaper: "+Looks.ArtPack+" / "+phase);current=true;break;
+          }
+        if(!current)Console.WriteLine(Looks.RefreshPath(artRoot,path)==null?"Active wallpaper is not managed by this update.":"Active wallpaper is on an older KOT pack.");
+        return 0;
+      }
+      if(args.Length==1&&args[0]=="--refresh-map"){
+        string artRoot=AppDomain.CurrentDomain.BaseDirectory;
+        foreach(Phase phase in Enum.GetValues(typeof(Phase))){
+          string raw=Path.Combine(artRoot,"assets","neon-v8",Looks.Files[(int)phase]);
+          string baked=Path.Combine(Path.GetDirectoryName(raw),"static",Path.ChangeExtension(Path.GetFileName(raw),".png"));
+          string updated=Looks.ApplyImagePath(artRoot,phase);
+          Check(File.Exists(updated),"current asset exists "+updated);
+          Check(Looks.RefreshPath(artRoot,raw)==updated,"raw "+raw+" maps to "+Looks.RefreshPath(artRoot,raw)+" rather than "+updated);
+          Check(Looks.RefreshPath(artRoot,baked)==updated,"baked "+baked+" maps to "+Looks.RefreshPath(artRoot,baked)+" rather than "+updated);
+          Check(Looks.RefreshPath(artRoot,updated)==null,"current art is not touched twice");
+          Check(Looks.RefreshPath(artRoot,Path.Combine(artRoot,"personal",Looks.Files[(int)phase]))==null,"personal art left alone");
+        }
+        Console.WriteLine("Wallpaper refresh mapping: "+checks+" cases passed.");return 0;
+      }
+      if(args.Length>0 && args[0]=="--probe"){
+        try{
+          var a=new WindowsLook().Capture();
+          Console.WriteLine("Read-only: {0} monitor(s), display enabled={1}, source file(s) available, {2} preferences snapshottable.",a.Monitors.Count,a.Enabled,a.Registry.Count);return 0;
+        }catch(Exception e){Console.Error.WriteLine(e);return 1;}
+      }
+      if(args.Length>0&&args[0]=="--make-static"){
+        string folder=AppDomain.CurrentDomain.BaseDirectory;
+        foreach(Phase p in Enum.GetValues(typeof(Phase))){
+          string file=Looks.ImagePath(folder,p);
+          string target=Path.Combine(Path.GetDirectoryName(file),"static",Path.ChangeExtension(Path.GetFileName(file),".png"));
+          Directory.CreateDirectory(Path.GetDirectoryName(target));
+          using(var art=WallpaperArt.Open(file))
+          using(var frame=new Bitmap(art.Size.Width,art.Size.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+          using(var canvas=new WallpaperFrame(art,frame.Size,new Rectangle(Point.Empty,frame.Size),Color.Black)){
+            if(art.Foreground==null)throw new Exception("Missing layers: "+p);
+            using(var g=Graphics.FromImage(frame))canvas.Paint(g,p,0,true,false);
+            frame.Save(target,System.Drawing.Imaging.ImageFormat.Png);
+          }
+          Console.WriteLine("Static ring rendered: "+p);
+        }
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--motion-sheet"){
+        string folder=AppDomain.CurrentDomain.BaseDirectory;
+        var dims=new Size(680,382);
+        using(var grid=new Bitmap(dims.Width*2,dims.Height*2))
+        using(var g=Graphics.FromImage(grid)){
+          for(int i=0;i<4;i++){
+            Phase phase=(Phase)i;
+            using(var art=WallpaperArt.Open(Looks.ImagePath(folder,phase)))
+            using(var preview=new Bitmap(dims.Width,dims.Height))
+            using(var pg=Graphics.FromImage(preview))
+            using(var frame=new WallpaperFrame(art,preview.Size,new Rectangle(Point.Empty,preview.Size),Color.Black)){
+              Check(art.Foreground!=null && art.Size==new Size(2560,1440),"layers for "+phase);
+              Check(art.UsesV7Motion&&(phase==Phase.Day?art.PaintedStars.Length==0:art.PaintedStars.Length>0),"scene-specific painted stars "+phase);
+              frame.Paint(pg,phase,2.6+i*.45,true,true);
+              g.DrawImageUnscaled(preview,(i%2)*dims.Width,(i/2)*dims.Height);
+            }
+          }
+          grid.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);
+        }
+        using(var art=WallpaperArt.Open(Looks.ImagePath(folder,Phase.Day)))
+        using(var screen=new Bitmap(art.Size.Width,art.Size.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+        using(var g=Graphics.FromImage(screen))
+        using(var frame=new WallpaperFrame(art,screen.Size,new Rectangle(Point.Empty,screen.Size),Color.Black)){
+          for(int i=0;i<6;i++)frame.Paint(g,Phase.Day,i*.016,true,true);
+          var watch=System.Diagnostics.Stopwatch.StartNew();
+          for(int i=0;i<90;i++)frame.Paint(g,Phase.Day,i*.016,true,true);
+          g.Flush();
+          Console.WriteLine("Rendered layered wallpaper: "+(watch.Elapsed.TotalMilliseconds/90).ToString("F2",System.Globalization.CultureInfo.InvariantCulture)+" ms/frame at "+screen.Width+"x"+screen.Height);
+        }
+        return 0;
+      }
+      if(args.Length>0&&args[0]=="--interior-smoke"){
+        var center=new Point(1280,720);
+        foreach(Phase phase in Enum.GetValues(typeof(Phase))){
+          using(var art=WallpaperArt.Open(Looks.ImagePath(AppDomain.CurrentDomain.BaseDirectory,phase)))
+          using(var first=new Bitmap(2560,1440))
+          using(var second=new Bitmap(2560,1440))
+          using(var frame=new WallpaperFrame(art,first.Size,new Rectangle(Point.Empty,first.Size),Color.Black)){
+            Check(art.Foreground!=null&&art.Size==first.Size,"layers "+phase);
+            using(var g=Graphics.FromImage(first))frame.Paint(g,phase,0,false,true);
+            using(var g=Graphics.FromImage(second))frame.Paint(g,phase,4.6,false,true);
+            int backgroundChanged=0,opaqueUnchanged=0;
+            for(int y=center.Y-330;y<=center.Y+330;y+=7)
+              for(int x=center.X-330;x<=center.X+330;x+=7){
+                int dx=x-center.X,dy=y-center.Y;
+                if(dx*dx+dy*dy>365*365)continue;
+                int alpha=art.Foreground.GetPixel(x,y).A;
+                bool differs=first.GetPixel(x,y)!=second.GetPixel(x,y);
+                if(alpha==0&&differs)backgroundChanged++;
+                if(alpha==255&&!differs)opaqueUnchanged++;
+                Check(alpha!=255||!differs,"interior lights must not overdraw opaque foreground "+phase);
+              }
+            Check(backgroundChanged>15&&opaqueUnchanged>400,"animated backing with stationary mascot "+phase);
+            Console.WriteLine("{0}: {1} backdrop samples changed, {2} opaque mascot samples unchanged.",phase,backgroundChanged,opaqueUnchanged);
+          }
+        }
+        return 0;
+      }
+      if(args.Length==2&&args[0]=="--signal-test"){
+        using(var ev=System.Threading.EventWaitHandle.OpenExisting(args[1]))ev.Set();
+        return 0;
+      }
+      if(args.Length>0&&args[0]=="--reopen-smoke"){
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string root=Path.Combine(Path.GetTempPath(),"KOT-reopen-"+Guid.NewGuid().ToString("N"));
+        string eventName=@"Local\KOT.Windows.Test."+Guid.NewGuid().ToString("N");
+        try{
+          string folder=AppDomain.CurrentDomain.BaseDirectory;
+          var reopenFake=new Fake();
+          var manager=new Session(reopenFake,folder,root);
+          manager.Select(Mode.Static,Phase.Night,false,0,0,DateTimeOffset.Now,false);
+          using(var form=new MainForm(manager,folder,true,false))
+          using(var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,eventName))
+          using(var listen=new ReopenWindowSignal(ev,form)){
+            form.Opacity=0;
+            form.Show();Application.DoEvents();
+            var firstHandle=form.Handle;
+            Check(form.Visible&&IsWindowVisible(firstHandle)&&IsIconic(firstHandle),"night background starts minimized, not hidden");
+            Check(form.ShowInTaskbar&&GetWindow(firstHandle,4)==IntPtr.Zero,"main form is an independent taskbar window");
+            int style=GetWindowLong(firstHandle,-20);
+            Check((style&0x40000)!=0&&(style&0x80)==0,"Windows app window eligible for taskbar and Alt+Tab");
+            SendMessage(firstHandle,0x112,new IntPtr(0xf120),IntPtr.Zero);Application.DoEvents();
+            Check(form.Visible&&!IsIconic(firstHandle),"native Windows restore");
+            SendMessage(firstHandle,0x112,new IntPtr(0xf060),IntPtr.Zero);Application.DoEvents();
+            Check(form.Visible&&IsIconic(firstHandle)&&form.Handle==firstHandle,"closing minimizes and preserves the native window");
+            SendMessage(firstHandle,0x112,new IntPtr(0xf120),IntPtr.Zero);Application.DoEvents();
+            Check(!IsIconic(firstHandle),"native restore after closing");
+            for(int cycle=0;cycle<3;cycle++){
+              form.Hide();
+              if(cycle==1)form.WindowState=FormWindowState.Minimized;
+              if(cycle==2){
+                form.WindowState=FormWindowState.Normal;
+                form.FormBorderStyle=FormBorderStyle.FixedDialog;
+                form.Location=new Point(-20000,-20000);
+              }
+              using(var secondary=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath,"--signal-test "+eventName){CreateNoWindow=true,UseShellExecute=false})){
+                if(!secondary.WaitForExit(3000)||secondary.ExitCode!=0)throw new Exception("Second instance did not signal.");
+              }
+              var sw=System.Diagnostics.Stopwatch.StartNew();
+              while((!form.Visible||form.WindowState==FormWindowState.Minimized)&&sw.ElapsedMilliseconds<3000){
+                Application.DoEvents();System.Threading.Thread.Sleep(10);
+              }
+              Check(form.Visible&&form.WindowState!=FormWindowState.Minimized,"reopen night form "+cycle);
+              Check(Screen.PrimaryScreen.WorkingArea.IntersectsWith(form.Bounds),"night window on screen "+cycle);
+            }
+            Check(reopenFake.Applies==1,"show request does not reapply wallpaper");
+            form.ExitKOT();
+          }
+          Console.WriteLine("Single-instance reopen: "+checks+" checks passed without changing Windows.");return 0;
+        }finally{Directory.Delete(root,true);}
+      }
+      if(args.Length>0&&args[0]=="--worker-restore-smoke"){
+        Application.EnableVisualStyles();
+        string folder=AppDomain.CurrentDomain.BaseDirectory;
+        string root=Path.Combine(Path.GetTempPath(),"KOT-worker-restore-"+Guid.NewGuid().ToString("N"));
+        using(var worker=new WallpaperWorker())
+        using(var form=new MainForm(new Session(new Fake(),folder,root),folder,true,true)){
+          form.Opacity=0;
+          form.Show();
+          Application.DoEvents();
+          var handle=form.Handle;
+          string art=Looks.ImagePath(folder,Phase.Night);
+          worker.Start(art,Phase.Night,false);
+          var watch=System.Diagnostics.Stopwatch.StartNew();
+          while(!worker.Active&&watch.ElapsedMilliseconds<6500){Application.DoEvents();System.Threading.Thread.Sleep(10);}
+          Check(worker.Active&&worker.ActivePath==art,"dedicated thread created hidden night wallpaper");
+          for(int i=0;i<5;i++){
+            form.WindowState=FormWindowState.Minimized;
+            Application.DoEvents();
+            Check(IsIconic(handle),"settings window minimized with wallpaper worker");
+            var shell=System.Threading.Tasks.Task.Factory.StartNew(()=>SendMessage(handle,0x112,new IntPtr(0xf120),IntPtr.Zero));
+            watch.Restart();
+            while(!shell.IsCompleted&&watch.ElapsedMilliseconds<2000){Application.DoEvents();System.Threading.Thread.Sleep(4);}
+            Check(shell.IsCompleted&&IsWindowVisible(handle)&&!IsIconic(handle),"settings restore with live night layer and separate sender");
+            Check(worker.Active&&form.Handle==handle,"desktop overlay and form retain native handles");
+          }
+          worker.Stop();
+          Check(!worker.Active,"worker publishes stop");
+          form.ExitKOT();
+        }
+        Console.WriteLine("Parallel night wallpaper and settings restore: "+checks+" checks passed, wallpaper not applied.");
+        return 0;
+      }
+      if(args.Length>0&&args[0]=="--focus-cues"){
+        Application.EnableVisualStyles();
+        using(var form=new Form{ShowInTaskbar=false,Opacity=0})
+        using(var list=new ListView{Dock=DockStyle.Fill,View=View.Details,HideSelection=false}){
+          list.Columns.Add("File",200);
+          list.Items.Add(new ListViewItem("demo.txt"));
+          form.Controls.Add(list);form.Show();list.Focus();Application.DoEvents();
+          var hwnd=list.Handle;
+          list.Items[0].Focused=true;
+          list.Items[0].Selected=false;
+          SendMessage(hwnd,0x128,new IntPtr(0x10002),IntPtr.Zero);
+          Check((SendMessage(hwnd,0x129,IntPtr.Zero,IntPtr.Zero).ToInt64()&1)==0,"keyboard focus initially visible");
+          using(var shown=new Bitmap(list.Width,list.Height))
+          using(var hidden=new Bitmap(list.Width,list.Height)){
+          list.DrawToBitmap(shown,list.ClientRectangle);
+          Check(ExplorerFocus.SuppressCue(hwnd),"request to remove mouse focus cue");
+          Application.DoEvents();
+          Check((SendMessage(hwnd,0x129,IntPtr.Zero,IntPtr.Zero).ToInt64()&1)!=0,"native list view received hidden cue");
+          list.Invalidate();list.Update();
+          list.DrawToBitmap(hidden,list.ClientRectangle);
+          int pixels=0;
+          for(int y=list.Items[0].Bounds.Top;y<list.Items[0].Bounds.Bottom;y++)
+            for(int x=0;x<Math.Min(list.Width,220);x++)if(shown.GetPixel(x,y)!=hidden.GetPixel(x,y))pixels++;
+          Check(pixels>0,"native row physically repainted without the cue");
+          Console.WriteLine("Repaint changed native row pixels: "+pixels);
+          }
+          Check(list.Items[0].Focused&&!list.Items[0].Selected,"logical item focus and selection unchanged");
+          SendMessage(hwnd,0x128,new IntPtr(0x10002),IntPtr.Zero);
+          Check((SendMessage(hwnd,0x129,IntPtr.Zero,IntPtr.Zero).ToInt64()&1)==0,"keyboard cue can become visible again");
+          Check(ExplorerFocus.SmallClick(new Point(-120,15),new Point(-119,16),new Size(4,4)),"genuine click on second screen");
+          Check(!ExplorerFocus.SmallClick(new Point(-120,15),new Point(-102,16),new Size(4,4)),"drag does not change cues");
+          form.Close();
+        }
+        using(var observer=new ExplorerFocus()){
+          observer.SetEnabled(true);Check(observer.Registered,"mouse-only Windows listener registers");
+          observer.SetEnabled(false);Check(!observer.Registered,"listener removed in base mode");
+        }
+        Console.WriteLine("Native focus cue state and click filtering: "+checks+" checks passed.");return 0;
+      }
+      if(args.Length>0&&args[0]=="--dynamic-ui"){
+        Application.EnableVisualStyles();
+        string folder=AppDomain.CurrentDomain.BaseDirectory;
+        string root=Path.Combine(Path.GetTempPath(),"KOT-dynamic-ui-"+Guid.NewGuid().ToString("N"));
+        var windows=new Fake();
+        var fixedClock=new DateTimeOffset(2026,3,20,6,35,0,TimeSpan.FromHours(4));
+        var manager=new Session(windows,folder,root);
+        using(var form=new MainForm(manager,folder,false,true,()=>fixedClock)){
+          form.ShowInTaskbar=false;form.Opacity=0;form.Show();Application.DoEvents();
+          var dynamicButton=(Button)form.Controls.Find("ModeDynamic",true)[0];
+          var sample=(Button)form.Controls.Find("ExampleLocation",true)[0];
+          var apply=(Button)form.Controls.Find("ApplyLook",true)[0];
+          Check(form.Controls.Find("SolarDemo",true).Length==0&&form.Controls.Find("SolarDemoTime",true).Length==0,"dynamic mode has no demo controls");
+          var latitude=(TextBox)form.Controls.Find("Latitude",true)[0];
+          var status=(Label)form.Controls.Find("LookStatus",true)[0];
+          dynamicButton.PerformClick();
+          Check(sample.Enabled&&apply.Enabled,"setup actions reachable from actual dynamic tile");
+          apply.PerformClick();
+          Check(windows.Applies==0&&status.Text.Length>0&&latitude.Focused,"missing coordinates show setup guidance, no system writes");
+          sample.PerformClick();
+          Check(latitude.Text.Length>0&&windows.Applies==0,"explicit sample fills fields without applying");
+          Check(form.PreviewPath==Looks.ImagePath(folder,Phase.Dawn),"preview uses the current clock");
+          latitude.Text=latitude.Text.Replace('.',',');
+          apply.PerformClick();
+          Check(manager.Config.Mode==Mode.Dynamic&&manager.Config.HasLocation&&windows.Applies==1,"actual apply button saves dynamic mode");
+          Check(windows.Last==Phase.Dawn,"apply uses current clock");
+          manager.Tick(fixedClock.AddHours(3));
+          Check(windows.Last==Phase.Day&&windows.Applies==2,"running dynamic advances from dawn to day");
+          manager.Tick(fixedClock.AddHours(12).AddMinutes(15));
+          Check(windows.Last==Phase.Dusk&&windows.Applies==3,"running dynamic advances to dusk");
+          manager.Tick(fixedClock.AddHours(16));
+          Check(windows.Last==Phase.Night&&windows.Applies==4,"running dynamic advances to night");
+          form.ExitKOT();
+        }
+        Console.WriteLine("Dynamic controls, apply and real phase changes: "+checks+" checks passed against a simulated Windows interface.");
+        return 0;
+      }
+      if(args.Length>0 && args[0]=="--layer-smoke"){
+        using(var desktop=new LiveDesktop()){
+          bool supported=desktop.Start(Looks.ImagePath(AppDomain.CurrentDomain.BaseDirectory,Phase.Night),Phase.Night,false);
+          Console.WriteLine(supported?"Verified hidden layer behind Explorer desktop icons; not shown.":"Explorer desktop layer unavailable; static fallback. Existing host "+LiveDesktop.CheckHost(false)+".");
+          return supported?0:2;
+        }
+      }
+      if(args.Length>1 && args[0]=="--ui-smoke"){
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        string tmp=Path.Combine(Path.GetTempPath(),"KOT-ui-"+Guid.NewGuid().ToString("N"));
+        try{
+          var folder=AppDomain.CurrentDomain.BaseDirectory;
+          using(var form=new MainForm(new Session(new Fake(),folder,tmp),folder,false,true)){
+            form.ShowInTaskbar=false;form.Opacity=0;form.Show();Application.DoEvents();
+            var actual=WindowsLook.ReadDesktop();
+            Check(form.CurrentPath==actual.Path,"live preview matches native wallpaper (read only)");
+            form.SelectSolarPreview(999,50.1002);
+            Check(form.CanApply&&String.IsNullOrEmpty(form.PreviewPath),"invalid coordinates show setup action and no preview");
+            form.SelectSolarPreview(53.1959,50.1002);
+            Check(form.CanApply&&form.PreviewPath==Looks.ImagePath(folder,Sun.At(DateTimeOffset.Now,53.1959,50.1002)),"dynamic preview follows coordinates and clock");
+            foreach(Phase phase in Enum.GetValues(typeof(Phase))){
+              form.SelectPreview(phase);
+              Check(form.PreviewPath==Looks.ImagePath(folder,phase),"selected preview "+phase);
+            }
+            form.SelectPreview(Phase.Night);form.PerformLayout();
+            Check(form.CurrentPath==actual.Path,"preview does not change current wallpaper");
+            using(var bitmap=new Bitmap(form.Width,form.Height)){
+              form.DrawToBitmap(bitmap,new Rectangle(0,0,bitmap.Width,bitmap.Height));
+              bitmap.Save(args[1],System.Drawing.Imaging.ImageFormat.Png);
+            }
+          }
+          Console.WriteLine("UI rendered; "+checks+" preview checks passed without applying a system theme.");return 0;
+        }finally{Directory.Delete(tmp,true);}
+      }
+      var rect=LiveDesktop.Fill(new Size(2560,1440),new Size(1920,1200));
+      Check(rect.Width>=1920&&rect.Height>=1200&&rect.X<=0&&rect.Y==0,"fill geometry");
+      using(var frameA=new Bitmap(800,450))
+      using(var frameB=new Bitmap(800,450)){
+        using(var g=Graphics.FromImage(frameA))NeonPulse.Paint(g,new Rectangle(0,0,800,450),Phase.Night,0);
+        using(var g=Graphics.FromImage(frameB))NeonPulse.Paint(g,new Rectangle(0,0,800,450),Phase.Night,1.25);
+        int diff=0;for(int y=0;y<450;y+=3)for(int x=0;x<800;x+=3)if(frameA.GetPixel(x,y)!=frameB.GetPixel(x,y))diff++;
+        Check(diff>20,"neon frame changes over time");
+      }
+      using(var ring=new Bitmap(960,540)){
+        using(var g=Graphics.FromImage(ring))NeonPulse.PaintRing(g,new Rectangle(0,0,960,540),Phase.Night,2.7);
+        Check(ring.GetPixel(480,270).A==0&&ring.GetPixel(480,390).A==0,"clean center of frame");
+        int covered=0;
+        for(int i=0;i<48;i++){
+          double a=i*Math.PI*2/48;
+          int x=480+(int)Math.Round(148.5*Math.Cos(a));
+          int y=270+(int)Math.Round(148.5*Math.Sin(a));
+          bool hit=false;
+          for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++)if(ring.GetPixel(x+dx,y+dy).A>80)hit=true;
+          if(hit)covered++;
+        }
+        Check(covered==48,"continuous round ring");
+      }
+      const double lat=53.1959,lon=50.1002;
+      var dawn=new DateTimeOffset(2026,3,20,2,35,0,TimeSpan.Zero);
+      var day=new DateTimeOffset(2026,3,20,9,0,0,TimeSpan.Zero);
+      var dusk=new DateTimeOffset(2026,3,20,14,50,0,TimeSpan.Zero);
+      var night=new DateTimeOffset(2026,3,20,22,0,0,TimeSpan.Zero);
+      Check(Sun.At(dawn,lat,lon)==Phase.Dawn,"Samara dawn");
+      Check(Sun.At(day,lat,lon)==Phase.Day,"Samara day");
+      Check(Sun.At(dusk,lat,lon)==Phase.Dusk,"Samara dusk");
+      Check(Sun.At(night,lat,lon)==Phase.Night,"Samara night");
+      Check(Sun.At(dawn.ToOffset(TimeSpan.FromHours(4)),lat,lon)==Phase.Dawn,"same instant with different timezone");
+      Check(Sun.At(new DateTimeOffset(2026,6,21,1,0,0,TimeSpan.Zero),89,0)==Phase.Day,"polar day");
+      Check(Sun.At(new DateTimeOffset(2026,12,21,13,0,0,TimeSpan.Zero),89,0)==Phase.Night,"polar night");
+      Check(!Session.ValidLocation(double.NaN,10)&&!Session.ValidLocation(88,181)&&Session.ValidLocation(-90,180),"location input");
+      var app=AppDomain.CurrentDomain.BaseDirectory;
+      foreach(var file in Looks.Files)using(var image=Image.FromFile(Looks.ImagePath(app,(Phase)Array.IndexOf(Looks.Files,file))))Check(image.Width>=1920 && image.Width*9==image.Height*16,file);
+      string temp=Path.Combine(Path.GetTempPath(),"KOT-test-"+Guid.NewGuid().ToString("N"));
+      var fake=new Fake();
+      var s=new Session(fake,app,temp);
+      try{
+        s.Select(Mode.Base,Phase.Day,false,0,0,day);
+        Check(fake.Captures==0&&fake.Applies==0&&fake.Restores==0,"base makes no system writes");
+        Reject(()=>s.Select(Mode.Dynamic,Phase.Day,false,0,0,day),"dynamic requires coordinates");
+        s.Select(Mode.Static,Phase.Night,false,0,0,day);
+        Check(fake.Last==Phase.Night&&fake.Captures==1&&s.HasBackup,"static captures once");
+        s.Tick(day);Check(fake.Applies==1,"static ignores clock");
+        s.Select(Mode.Dynamic,Phase.Night,true,lat,lon,dawn);
+        Check(fake.Last==Phase.Dawn&&fake.Captures==1,"dynamic uses sun without recapturing");
+        s.Tick(dawn.AddMinutes(1));Check(fake.Applies==2,"no repaint during same phase");
+        s.Tick(day);Check(fake.Last==Phase.Day&&fake.Applies==3,"dynamic changes on phase boundary");
+        fake.FailNext=true;
+        Reject(()=>s.Select(Mode.Static,Phase.Night,true,lat,lon,day),"rolled back failed switch");
+        Check(fake.Last==Phase.Day&&s.Config.Mode==Mode.Dynamic&&s.Applied==Phase.Day,"keep previous mode after failed switch");
+        var opened=new Session(fake,app,temp);
+        Check(opened.Config.Mode==Mode.Dynamic&&opened.Config.HasLocation,"persisted mode");
+        opened.Tick(night);Check(fake.Last==Phase.Night,"dynamic continues after re-open");
+        fake.FailRestore=true;
+        Reject(()=>opened.Select(Mode.Base,Phase.Day,true,lat,lon,night),"failed base restore reported");
+        Check(opened.Config.Mode==Mode.Dynamic&&opened.HasBackup,"failed base restore preserves original backup and active mode");
+        fake.FailRestore=false;
+        opened.Select(Mode.Base,Phase.Day,true,lat,lon,night);
+        Check(fake.Last==null&&fake.Restores==1&&!opened.HasBackup,"base restores original and stops management");
+        opened.Tick(day);Check(fake.Last==null,"base remains unchanged");
+        fake.FailNext=true;
+        Reject(()=>opened.Select(Mode.Static,Phase.Day,false,0,0,day),"first app failure");
+        Check(fake.Last==null&&fake.Restores==2&&!opened.HasBackup,"first failure restores original");
+      }finally{Directory.Delete(temp,true);}
+      Console.WriteLine("Passed: "+checks);
+      return 0;
+    }
+  }
+}
