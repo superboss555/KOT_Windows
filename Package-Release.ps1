@@ -36,10 +36,18 @@ foreach ($f in $entries.Values) {
     if (!(Test-Path -LiteralPath $f -PathType Leaf)) { throw "Missing required game artwork: $f" }
 }
 $null = [IO.Directory]::CreateDirectory($assetTarget)
+$emptyStarLists = @{}
 foreach ($rel in $entries.Keys) {
     $dest = Join-Path $assetTarget $rel
     $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
-    Copy-Item -LiteralPath $entries[$rel] -Destination $dest
+    if ((Get-Item -LiteralPath $entries[$rel]).Length -eq 0) {
+        if ($rel -notlike 'stars/*.txt') { throw "Unexpected empty artwork: $rel" }
+        # GitHub cannot store an empty release asset. A blank line still defines zero stars.
+        [IO.File]::WriteAllBytes($dest,[byte[]]@(10))
+        $emptyStarLists[$rel] = $true
+    } else {
+        Copy-Item -LiteralPath $entries[$rel] -Destination $dest
+    }
 }
 foreach ($rel in $files) {
     Copy-Item -LiteralPath (Join-Path $root $rel) -Destination (Join-Path $package $rel)
@@ -69,7 +77,9 @@ try {
             $item = $archive.Entries | Where-Object { $_.FullName.Replace('\','/') -eq $name } | Select-Object -First 1
             $stream=$item.Open()
             try { $hash=(Get-FileHash -InputStream $stream).Hash } finally {$stream.Dispose()}
-            if ($hash -ne (Get-FileHash -LiteralPath $entries[$rel]).Hash) { throw "Artwork differs: $rel" }
+            if ($emptyStarLists.ContainsKey($rel)) {
+                if ($item.Length -ne 1 -or $hash -ine '01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b') { throw "Invalid blank star list: $rel" }
+            } elseif ($hash -ne (Get-FileHash -LiteralPath $entries[$rel]).Hash) { throw "Artwork differs: $rel" }
         }
     } finally { $archive.Dispose() }
     if (Test-Path -LiteralPath $zip) { [IO.File]::Replace($temporary,$zip,[NullString]::Value) }
