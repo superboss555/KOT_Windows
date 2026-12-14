@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading;
@@ -8,6 +8,10 @@ using Windows.System.UserProfile;
 
 namespace KOT {
   internal sealed class LockScreenSync:IDisposable {
+    static readonly System.Text.RegularExpressions.Regex KotImage=new System.Text.RegularExpressions.Regex(
+      @"/assets/neon(?:-[a-z0-9]+)?/lockscreen(?:-ring)?/(dawn|day|dusk|night)\.(jpg|png)$",
+      System.Text.RegularExpressions.RegexOptions.IgnoreCase|System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    internal const string BackupFile="original-lockscreen.png";
     string desired,attempted,confirmed;
     int retryAt;
     CancellationTokenSource operation;
@@ -46,12 +50,60 @@ namespace KOT {
       attempted=desired;retryAt=unchecked(now+60000);
       operation=new CancellationTokenSource(12000);
       string path=attempted;var token=operation.Token;
-      pending=Task.Run(()=>SetImage(path,token));
+      var data=Uninstaller.UserData;
+      pending=Task.Run(async ()=>{
+        PreserveOriginal(data);
+        await SetImage(path,token).ConfigureAwait(false);
+      });
     }
 
+    internal static bool IsKotImage(string path){return !String.IsNullOrEmpty(path)&&KotImage.IsMatch(path.Replace('\\','/'));}
+    static void PreserveOriginal(string data){
+      if(IsKotImage(ReadImage()))return;
+      string backup=Path.Combine(data,BackupFile),temp=backup+".tmp";
+      Updates.SafeEntry(data);Updates.SafeEntry(backup);Updates.SafeEntry(temp);
+      using(var stream=LockScreen.GetImageStream())
+      using(var input=stream.AsStreamForRead())
+      using(var image=System.Drawing.Image.FromStream(input)){
+        image.Save(temp,System.Drawing.Imaging.ImageFormat.Png);
+      }
+      if(File.Exists(backup))File.Replace(temp,backup,null);else File.Move(temp,backup);
+    }
+    internal void StopAndWait(){
+      desired=null;confirmed=null;
+      if(operation!=null)operation.Cancel();
+      if(pending!=null){
+        try{if(!pending.Wait(15000))throw new IOException("Экран блокировки ещё обновляется. Повтори удаление позже.");}
+        catch(AggregateException){}
+        Poll();
+      }
+    }
+    internal static string RestoreSource(string current,string data,string systemPicture){
+      if(!IsKotImage(current))return null;
+      string backup=Path.Combine(data,BackupFile);
+      Updates.SafeEntry(backup);
+      return File.Exists(backup)?backup:systemPicture;
+    }
+    internal static void RestoreOriginal(string data){
+      string stock=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"Web","Screen","img100.jpg");
+      string source=RestoreSource(ReadImage(),data,stock);
+      if(source==null)return;
+      using(var timeout=new CancellationTokenSource(15000)){
+        if(String.Equals(source,stock,StringComparison.OrdinalIgnoreCase))
+          SetImage(stock,timeout.Token).GetAwaiter().GetResult();
+        else RestoreStream(source,timeout.Token).GetAwaiter().GetResult();
+      }
+    }
+    static async Task RestoreStream(string source,CancellationToken token){
+      var file=await StorageFile.GetFileFromPathAsync(source).AsTask(token).ConfigureAwait(false);
+      using(var stream=await file.OpenAsync(FileAccessMode.Read).AsTask(token).ConfigureAwait(false))
+        await LockScreen.SetImageStreamAsync(stream).AsTask(token).ConfigureAwait(false);
+    }
     static bool Same(string left,string right){return String.Equals(left,right,StringComparison.OrdinalIgnoreCase);}
     internal static string ReadImage(){
-      var uri=LockScreen.OriginalImageFile;
+      Uri uri;
+      try{uri=LockScreen.OriginalImageFile;}
+      catch(Exception ex){if(ex.HResult!=unchecked((int)0x80070002))throw;return null;}
       return uri!=null&&uri.IsFile?uri.LocalPath:null;
     }
     internal static async Task SetImage(string path,CancellationToken token){

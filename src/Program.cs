@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -7,7 +7,22 @@ using System.Windows.Forms;
 
 namespace KOT {
   static class Program {
+    internal const string InstanceName=@"Local\KOT.Windows.Theme";
     [STAThread] static void Main(string[] args) {
+      int helperPid;
+      if(args.Length==2&&args[0]=="--restart-after"){
+        if(!Int32.TryParse(args[1],out helperPid)||helperPid<=0||helperPid==Process.GetCurrentProcess().Id)return;
+        try{using(var parent=Process.GetProcessById(helperPid)){
+          if(!String.Equals(parent.MainModule.FileName,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)||
+            !parent.WaitForExit(15000))return;
+        }}catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){return;}
+        args=new string[0];
+      }
+      if(args.Length==2&&args[0]=="--apply-update"&&Int32.TryParse(args[1],out helperPid)&&helperPid>0){
+        Environment.ExitCode=UpdateInstall.RunHelper(helperPid);return;
+      }
+      if(args.Length==3&&args[0]=="--update-finished"&&Int32.TryParse(args[2],out helperPid)&&helperPid>0)
+        UpdateInstall.CleanAfterHelper(AppDomain.CurrentDomain.BaseDirectory,args[1],helperPid);
       if(args.Length==1&&args[0]=="--refresh-art"){
         try{WindowsLook.RefreshArt(AppDomain.CurrentDomain.BaseDirectory);}
         catch(Exception){Environment.ExitCode=1;}
@@ -18,7 +33,7 @@ namespace KOT {
       bool tray=args.Length>0&&args[0]=="--tray";
       bool first;
       using(var signal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\KOT.Windows.Show"))
-      using(var instance=new Mutex(true,@"Local\KOT.Windows.Theme",out first)){
+      using(var instance=new Mutex(true,InstanceName,out first)){
         if(!first){
           // Ярлык просит уже работающий экземпляр показать окно, не создавая второй процесс обоев.
           if(!tray){GrantForeground();signal.Set();}
@@ -29,7 +44,7 @@ namespace KOT {
         try{
           string folder=AppDomain.CurrentDomain.BaseDirectory;
           string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"KOT Windows");
-          using(var form=new MainForm(new Session(new WindowsLook(),folder,data),folder,tray))
+          using(var form=new MainForm(new Session(new WindowsLook(),folder,data),folder,tray,updateData:data))
           using(var stop=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\KOT.Windows.Stop."+Process.GetCurrentProcess().Id))
           using(new ReopenWindowSignal(signal,form))
           using(new WindowSignal(stop,form,form.ExitKOT)){

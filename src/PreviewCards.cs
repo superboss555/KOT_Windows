@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
@@ -8,25 +8,46 @@ using System.Windows.Forms;
 namespace KOT {
   sealed class ModeTile:Button {
     readonly string title,summary;
-    bool picked;
+    bool picked,hover;
+    readonly Stopwatch hoverTime=new Stopwatch();
     public ModeTile(string title,string summary) {
       this.title=title;this.summary=summary;Text=title;AccessibleDescription=summary;
       Dock=DockStyle.Fill;Margin=new Padding(3);Cursor=Cursors.Hand;
       SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint,true);
     }
     public void Mark(bool selected){if(picked!=selected){picked=selected;Invalidate();}}
+    protected override void OnMouseEnter(EventArgs e){hover=true;hoverTime.Restart();Invalidate();base.OnMouseEnter(e);}
+    protected override void OnMouseLeave(EventArgs e){hover=false;hoverTime.Reset();Invalidate();base.OnMouseLeave(e);}
+    internal void AnimateHover(){if(hover&&Enabled&&Visible)Invalidate();}
+    internal static void PaintHover(Graphics g,int width,int height,double seconds){
+      int inset=KotGeometry.Cut(g,14);
+      int lane=width-2*inset;
+      if(lane<=0||height<12)return;
+      var state=g.Save();
+      try{
+        g.TranslateTransform(inset,0);
+        MainForm.PaintTitleGlint(g,lane,height-KotGeometry.Cut(g,6),(int)Math.Round(g.DpiX),seconds*4+.32);
+      }finally{g.Restore(state);}
+    }
     protected override void OnPaint(PaintEventArgs e){
-      var g=e.Graphics;g.Clear(picked?Color.FromArgb(51,36,77):MainForm.Panel);
+      var g=e.Graphics;g.Clear(UiPalette.Map(MainForm.Bg));
       if(Width<4||Height<4)return;
+      var shape=KotGeometry.CutCorners(1,1,Width-2,Height-2,KotGeometry.Cut(g,12));
+      var palette=UiPalette.Current;
+      var body=picked?UiPalette.Map(Color.FromArgb(53,44,47)):palette.Surface;
+      if(hover&&Enabled)body=UiPalette.Mix(body,palette.Accent,.12);
+      using(var fill=new SolidBrush(body))g.FillPolygon(fill,shape);
       int side=Math.Max(7,Font.Height*3/4),lineHeight=Font.Height+2;
       int top=Math.Max(2,(Height-2*lineHeight)/2);
-      using(var p=new Pen(picked?MainForm.Violet:Color.FromArgb(64,49,91),picked?2:1))
-        g.DrawRectangle(p,1,1,Width-3,Height-3);
+      using(var p=new Pen(picked||hover&&Enabled?palette.Accent:UiPalette.Map(Color.FromArgb(64,49,91)),KotGeometry.Stroke(g,picked)))
+        g.DrawPolygon(p,shape);
       using(var t=new Font(Font,FontStyle.Bold)){
-        TextRenderer.DrawText(g,title,t,new Rectangle(side,top,Math.Max(1,Width-2*side),lineHeight),MainForm.Ink,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
+        TextRenderer.DrawText(g,title,t,new Rectangle(side,top,Math.Max(1,Width-2*side),lineHeight),UiPalette.Map(MainForm.Ink),TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
       }
-      TextRenderer.DrawText(g,summary,Font,new Rectangle(side,top+lineHeight,Math.Max(1,Width-2*side),lineHeight),MainForm.Muted,TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
-      if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10),MainForm.Acid,MainForm.Panel);
+      TextRenderer.DrawText(g,summary,Font,new Rectangle(side,top+lineHeight,Math.Max(1,Width-2*side),lineHeight),UiPalette.Map(MainForm.Muted),TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
+      if(hover&&Enabled&&SystemInformation.IsMenuAnimationEnabled)
+        PaintHover(g,Width,Height,hoverTime.Elapsed.TotalSeconds);
+      KotButton.DrawKeyboardCue(this,g);
     }
   }
 
@@ -47,21 +68,30 @@ namespace KOT {
     }
     protected override void OnPaint(PaintEventArgs e){
       var g=e.Graphics;
-      g.Clear(MainForm.Panel);
+      KotGeometry.PaintSurround(this,g,InvokePaintBackground);
       if(Width<4||Height<4)return;
+      int inset=KotGeometry.Cut(g,2);
+      if(Width<=2*inset||Height<=2*inset)return;
+      var shape=KotGeometry.CutCorners(inset,inset,Width-2*inset,Height-2*inset,KotGeometry.Cut(g,11));
+      using(var clip=new GraphicsPath()){
+        clip.AddPolygon(shape);g.SetClip(clip,CombineMode.Intersect);
+      }
       if(thumb!=null){
         g.InterpolationMode=InterpolationMode.HighQualityBicubic;
         int h=(int)(Width*(double)thumb.Height/thumb.Width);
         if(h>=Height)g.DrawImage(thumb,new Rectangle(0,(Height-h)/2,Width,h));
         else {int w=(int)(Height*(double)thumb.Width/thumb.Height);g.DrawImage(thumb,new Rectangle((Width-w)/2,0,w,Height));}
       }
-      if(!usable&&!picked)using(var veil=new SolidBrush(Color.FromArgb(120,13,11,25)))g.FillRectangle(veil,ClientRectangle);
+      if(!usable&&!picked)using(var veil=new SolidBrush(UiPalette.Map(Color.FromArgb(120,13,11,25))))g.FillRectangle(veil,ClientRectangle);
       int bar=Math.Min(Height,Math.Max(22,Font.Height+7));
-      using(var fill=new SolidBrush(Color.FromArgb(227,12,9,24)))g.FillRectangle(fill,0,Height-bar,Width,bar);
-      TextRenderer.DrawText(g,Text,Font,new Rectangle(7,Height-bar,Width-14,bar),picked?MainForm.Ink:MainForm.Muted,TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.EndEllipsis);
-      using(var border=new Pen(picked?Looks.Accents[(int)phase]:Color.FromArgb(89,64,124),picked?3:1))
-        g.DrawRectangle(border,1,1,Width-3,Height-3);
-      if(Focused&&usable&&ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10),MainForm.Acid,MainForm.Panel);
+      using(var fill=new SolidBrush(UiPalette.Map(Color.FromArgb(227,12,9,24))))g.FillRectangle(fill,0,Height-bar,Width,bar);
+      TextRenderer.DrawText(g,Text,Font,new Rectangle(7,Height-bar,Width-14,bar),picked?UiPalette.Map(MainForm.Ink):UiPalette.Map(MainForm.Muted),TextFormatFlags.VerticalCenter|TextFormatFlags.HorizontalCenter|TextFormatFlags.EndEllipsis);
+      g.ResetClip();
+      var palette=UiPalette.Current;
+      Color edge=picked?palette.Accent:UiPalette.Mix(palette.Edge,palette.Signal,.38);
+      using(var border=new Pen(edge,KotGeometry.EmphasisStroke(g,picked)))
+        g.DrawPolygon(border,shape);
+      if(usable)KotButton.DrawKeyboardCue(this,g);
     }
     protected override void Dispose(bool disposing){if(disposing&&thumb!=null)thumb.Dispose();base.Dispose(disposing);}
   }
@@ -76,6 +106,11 @@ namespace KOT {
     WallpaperArt art;
     WallpaperFrame frame;
     Size frameSize;
+    Color? solidDesktop;
+    internal void ApplyUiTheme(){
+      Color outside=solidDesktop??BackColor;
+      if(picture.BackColor!=outside){picture.BackColor=outside;ClearFrame();picture.Invalidate();}
+    }
     static readonly Stopwatch Clock=Stopwatch.StartNew();
     public string WallpaperPath {get;private set;}
     public ViewCard(string section,Color accent){
@@ -87,13 +122,19 @@ namespace KOT {
       table.RowStyles.Add(new RowStyle(SizeType.Absolute,26));
       table.RowStyles.Add(new RowStyle(SizeType.Absolute,20));
       var head=MainForm.LabelFor(section,accent);head.Font=new Font("Segoe UI",10,FontStyle.Bold);table.Controls.Add(head,0,0);
+      head.Paint+=(s,e)=>{
+        var palette=UiPalette.Current;
+        if(UiThemeArt.HasBadge(palette)&&head.Width>TextRenderer.MeasureText(head.Text,head.Font).Width+KotGeometry.Cut(e.Graphics,36))
+          UiThemeArt.Badge(e.Graphics,head.ClientRectangle,head.BackColor,palette);
+      };
       picture.Dock=DockStyle.Fill;picture.Margin=new Padding(0);
-      picture.BackColor=MainForm.Bg;picture.AccessibleName=section;picture.Paint+=DrawMotion;
+      picture.Name="WallpaperPreview";picture.BackColor=MainForm.Panel;picture.AccessibleName=section;picture.Paint+=DrawMotion;
       table.Controls.Add(picture,0,1);
       kind=MainForm.LabelFor("",MainForm.Ink);kind.Font=new Font("Segoe UI",10,FontStyle.Bold);kind.AutoEllipsis=true;table.Controls.Add(kind,0,2);
       note=MainForm.LabelFor("",MainForm.Muted);note.Font=new Font("Segoe UI",9);note.AutoEllipsis=true;table.Controls.Add(note,0,3);
       Controls.Add(table);
     }
+    protected override void OnResize(EventArgs e){base.OnResize(e);KotGeometry.ClipPanel(this,15);}
     public void PrepareTypography(int dpi){
       float scale=dpi/96f;
       Padding=new Padding((int)(9*scale),(int)(5*scale),(int)(9*scale),(int)(4*scale));
@@ -125,8 +166,9 @@ namespace KOT {
       WallpaperPath=view==null?null:view.Path;
       string theme=view==null||view.Light==null?"":view.Light.Value?"  ·  Светлая тема":"  ·  Тёмная тема";
       kind.Text=label+theme;
-      Color outside=view==null?MainForm.Bg:view.Background;
-      if(picture.BackColor!=outside){picture.BackColor=outside;ClearFrame();}
+      // A real solid-color desktop still uses its Windows color; image margins belong to the card.
+      solidDesktop=view!=null&&String.IsNullOrEmpty(WallpaperPath)?(Color?)view.Background:null;
+      ApplyUiTheme();
       string stamp=String.IsNullOrEmpty(WallpaperPath)?"":WallpaperPath+"|"+File.GetLastWriteTimeUtc(WallpaperPath).Ticks;
       string message=view==null?"":view.Note;
       if(stamp!=imageKey){

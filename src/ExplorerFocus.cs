@@ -11,14 +11,18 @@ namespace KOT {
   // Читаем только отпускание основной кнопки в файловой области; ввод не перехватываем.
   internal sealed class ExplorerFocus:NativeWindow,IDisposable {
     const int WmInput=0xff, WmUpdate=0x128, WmQuery=0x129, HideFocus=0x10000;
-    const int ListSelectedCount=0x1032;
+    const int ListSelectedCount=0x1032,ListNextItem=0x100c,ListItemFocused=1;
+    readonly bool desktopOnly;
     readonly Timer settle=new Timer{Interval=36};
     readonly Dictionary<IntPtr,uint> changed=new Dictionary<IntPtr,uint>();
     bool registered;
     Point pressed;
     IntPtr pressedTarget,pending;
     internal bool Registered {get{return registered;}}
-    public ExplorerFocus(){settle.Tick+=(s,e)=>Commit();}
+    public ExplorerFocus(bool desktopOnly=false){
+      this.desktopOnly=desktopOnly;
+      settle.Tick+=(s,e)=>Commit();
+    }
     public void SetEnabled(bool enable){
       if(enable==registered)return;
       if(enable){
@@ -75,7 +79,15 @@ namespace KOT {
         IntPtr selected;
         if(SendMessageTimeout(target,ListSelectedCount,IntPtr.Zero,IntPtr.Zero,2,35,out selected)==IntPtr.Zero||selected!=IntPtr.Zero)return;
       }
-      if(SuppressCue(target)){
+      bool changedCue=SuppressCue(target);
+      if(ClassOf(target)=="SysListView32"){
+        IntPtr focused;
+        // An already-hidden cue can still be on screen after Explorer finishes deselecting an icon.
+        // Redraw the list without erasing its background and without changing selection or focus.
+        if(SendMessageTimeout(target,ListNextItem,new IntPtr(-1),new IntPtr(ListItemFocused),2,35,out focused)!=IntPtr.Zero&&focused.ToInt64()>=0)
+          InvalidateRect(target,IntPtr.Zero,false);
+      }
+      if(changedCue){
         if(changed.Count>96){
           var stale=new List<IntPtr>();
           foreach(var item in changed)if(!IsWindow(item.Key))stale.Add(item.Key);
@@ -90,11 +102,12 @@ namespace KOT {
          (before.ToInt64()&1)!=0)return false;
       return PostMessage(target,WmUpdate,new IntPtr(HideFocus|1),IntPtr.Zero);
     }
-    static IntPtr FileArea(Point cursor){
+    IntPtr FileArea(Point cursor){
       var hit=WindowFromPoint(cursor);
       IntPtr root=GetAncestor(hit,2);
       string kind=ClassOf(root);
-      if(kind!="Progman"&&kind!="WorkerW"&&kind!="CabinetWClass"&&kind!="ExploreWClass")return IntPtr.Zero;
+      bool desktop=kind=="Progman"||kind=="WorkerW";
+      if(!desktop&&(desktopOnly||(kind!="CabinetWClass"&&kind!="ExploreWClass")))return IntPtr.Zero;
       IntPtr content=IntPtr.Zero;
       for(IntPtr h=hit;h!=IntPtr.Zero&&h!=root;h=GetAncestor(h,1)){
         string cls=ClassOf(h);
@@ -137,6 +150,7 @@ namespace KOT {
     [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
     [DllImport("user32.dll")]static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")]static extern bool IsWindow(IntPtr window);
+    [DllImport("user32.dll")]static extern bool InvalidateRect(IntPtr window,IntPtr rect,bool erase);
     [DllImport("user32.dll")]static extern bool PostMessage(IntPtr window,int message,IntPtr wp,IntPtr lp);
     [DllImport("user32.dll")]static extern IntPtr SendMessageTimeout(IntPtr window,int message,IntPtr wp,IntPtr lp,uint flags,uint ms,out IntPtr result);
   }

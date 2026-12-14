@@ -1,8 +1,9 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace KOT {
@@ -44,7 +45,182 @@ namespace KOT {
       var dpi=new[]{96,96,96,96,96,120,144,192};
       try{
         RunCases(check,app,temp,dpi,labels,sizes);
+        RunThemes(check,app,temp);
       }finally{if(Directory.Exists(temp))Directory.Delete(temp);}
+    }
+
+    static void RunThemes(Action<bool,string> check,string app,string temp){
+      string file=Path.Combine(temp,"ui-theme.txt");
+      using(var bitmap=new Bitmap(520,350))
+      using(var graphics=Graphics.FromImage(bitmap)){
+        foreach(var palette in UiPalette.All){
+          graphics.Clear(palette.Poster);
+          UiThemeArt.Backdrop(graphics,new Rectangle(0,0,520,350),palette);
+          int painted=0;
+          for(int y=4;y<350;y+=4)for(int x=4;x<520;x+=4)
+            if(bitmap.GetPixel(x,y).ToArgb()!=palette.Poster.ToArgb())painted++;
+          check(UiThemeArt.Active(palette)?painted>180:painted==0,"themed backdrop paints only where intended: "+palette.Key);
+          if(!UiThemeArt.HasBadge(palette))continue;
+          graphics.Clear(palette.Surface);
+          UiThemeArt.Badge(graphics,new Rectangle(0,0,140,34),palette.Surface,palette);
+          int farthest=-1;
+          for(int y=0;y<34;y++)for(int x=0;x<140;x++)
+            if(bitmap.GetPixel(x,y).ToArgb()!=palette.Surface.ToArgb())farthest=Math.Max(farthest,x);
+          check(farthest>=100&&farthest<=128,"button badge has at least 11 px right clearance at 96 DPI: "+palette.Key);
+        }
+      }
+      try{
+        using(var form=new MainForm(new Session(new ReadOnlyLook(),app,temp),app,false,true,updateData:temp)){
+          form.Opacity=0;form.Show();form.LayoutForTest(new Size(1000,770),96);Application.DoEvents();
+          Func<string,Control> named=name=>form.Controls.Find(name,true).Single();
+          string wallpaper=form.CurrentPath;
+          var appearance=(Button)named("AppearanceTab");
+          var themes=(Button)named("ThemesTab");
+          var updates=(Button)named("UpdatesTab");
+          check(appearance.Left<themes.Left&&themes.Left<updates.Left,"Themes is the middle tab");
+          var visiblePages=new[]{named("SettingsScroll"),named("ThemesPage"),named("UpdatesPage")};
+          bool showedBlank=false;
+          EventHandler checkVisible=(s,e)=>{if(!visiblePages.Any(page=>page.Visible))showedBlank=true;};
+          foreach(var page in visiblePages)page.VisibleChanged+=checkVisible;
+          foreach(var palette in UiPalette.All){
+            themes.PerformClick();Application.DoEvents();
+            var row=(Button)named("Theme-"+palette.Key);
+            check(named("ThemesPage").Visible&&!named("UpdatesPage").Visible&&row.Visible,"theme card reachable: "+palette.Key);
+            row.PerformClick();Application.DoEvents();
+            var outer=UiThemeArt.Active(palette)?Color.Transparent:palette.Background;
+            check(File.ReadAllText(file)==palette.Key&&named("ThemesPage").BackColor==outer,
+              "selected palette updates the live theme page and saves separately: "+palette.Key);
+            var brand=named("SettingsBrand");
+            check(brand.Parent.BackColor==outer&&brand.BackColor==outer&&
+              brand.Parent.Parent.BackColor==palette.Poster&&
+              brand.ForeColor==(palette.Poster==palette.Background?palette.Accent:palette.Background),
+              "poster masthead uses readable lettering: "+palette.Key);
+            check(named("CloseWindow").ForeColor==palette.Accent,"title controls follow "+palette.Key);
+            updates.PerformClick();Application.DoEvents();
+            check(named("UpdatesPage").BackColor==outer&&
+              named("CheckForUpdates").BackColor==palette.Accent&&named("UpdatesCard").BackColor==palette.Surface,
+              "update controls follow "+palette.Key);
+            appearance.PerformClick();Application.DoEvents();
+            check(form.BackColor==palette.Background&&named("SettingsScroll").BackColor==outer&&
+              named("SettingsLayout").BackColor==(palette.Key=="nightcity"?Color.Transparent:palette.Background)&&
+              named("CurrentPreview").BackColor==palette.Surface,
+              "appearance controls follow "+palette.Key);
+            form.SelectPreview(Phase.Day);
+            Application.DoEvents();
+            int selectedOutline=OutlineRows(named("PhaseDay"),palette.Accent);
+            int ordinaryOutline=OutlineRows(named("PhaseDawn"),UiPalette.Mix(palette.Edge,palette.Signal,.38));
+            int applyOutline=OutlineRows(named("ApplyLook"),palette.ApplyOutline);
+            check(Contrast(palette.ApplyOutline,palette.Accent)>=3,"apply border contrasts with fill: "+palette.Key);
+            check(ordinaryOutline>=2&&selectedOutline>=ordinaryOutline&&applyOutline>=2,
+              "bold borders on phase cards and apply button are painted in "+palette.Key+
+              ": "+ordinaryOutline+"/"+selectedOutline+"/"+applyOutline);
+            if(palette.Key=="nightcity")check(named("PhaseDawn").Parent.BackColor==Color.Transparent&&
+              named("LocationPicker").BackColor==Color.Transparent&&named("CityMatchHint").BackColor==Color.Transparent,
+              "city backdrop remains visible behind the phase and location controls");
+            check(form.CurrentPath==wallpaper&&!File.Exists(Path.Combine(temp,"settings.json")),
+              "changing interface theme never applies or saves desktop wallpaper");
+          }
+          for(int i=0;i<8;i++){
+            updates.PerformClick();themes.PerformClick();appearance.PerformClick();
+          }
+          check(!showedBlank&&visiblePages.Count(page=>page.Visible)==1,
+            "forward, reverse and rapid tab changes leave no blank intermediate page");
+          foreach(var page in visiblePages)page.VisibleChanged-=checkVisible;
+          form.Close();
+        }
+        using(var newForm=new MainForm(new Session(new ReadOnlyLook(),app,temp),app,false,true,updateData:temp)){
+          check(newForm.BackColor==UiPalette.All[4].Background,"application opens in the saved interface theme");
+        }
+      }finally{if(File.Exists(file))File.Delete(file);}
+    }
+
+    static double Luma(Color c){
+      Func<int,double> linear=v=>v<=10?v/3294.6:Math.Pow((v/255.0+.055)/1.055,2.4);
+      return .2126*linear(c.R)+.7152*linear(c.G)+.0722*linear(c.B);
+    }
+    static double Contrast(Color a,Color b){
+      double x=Luma(a)+.05,y=Luma(b)+.05;
+      return Math.Max(x,y)/Math.Min(x,y);
+    }
+    static int OutlineRows(Control control,Color color){
+      using(var image=new Bitmap(control.Width,control.Height)){
+        control.DrawToBitmap(image,control.ClientRectangle);
+        int rows=0;
+        for(int y=0;y<7;y++)if(image.GetPixel(control.Width/2,y).ToArgb()==color.ToArgb())rows++;
+        return rows;
+      }
+    }
+
+    [DllImport("user32.dll")]static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,IntPtr l);
+
+    static void CheckTitle(MainForm form,Action<bool,string> check){
+      const int lane=1000,width=MainForm.TitlePulseWidth;
+      double cycle=(lane+width+2)/(double)MainForm.TitlePulseSpeed;
+      double first=MainForm.TitleGlintX(7,lane,width,96);
+      double next=MainForm.TitleGlintX(7+.03,lane,width,96);
+      check(Math.Abs(next-first-MainForm.TitlePulseSpeed*.03)<.01,"title animation advances by elapsed time with subpixel precision");
+      using(var bitmap=new Bitmap(lane+4,3))
+      using(var graphics=Graphics.FromImage(bitmap)){
+        foreach(double seconds in new[]{cycle-.001,cycle+.001}){
+          graphics.Clear(Color.Black);
+          MainForm.PaintTitleGlint(graphics,lane,0,96,seconds);
+          check(bitmap.GetPixel(0,0).ToArgb()==Color.Black.ToArgb()&&
+            bitmap.GetPixel(lane-1,0).ToArgb()==Color.Black.ToArgb(),"glint crosses the loop boundary offscreen");
+        }
+        var original=UiPalette.Current;
+        try{
+          foreach(var palette in UiPalette.All){
+            UiPalette.Current=palette;
+            var title=UiPalette.Map(Color.FromArgb(22,17,36));
+            var tint=MainForm.TitlePulseColor(palette);
+            graphics.Clear(title);
+            var time=(150+width+1)/(double)MainForm.TitlePulseSpeed;
+            MainForm.PaintTitleGlint(graphics,lane,0,96,time);
+            var center=bitmap.GetPixel(222,2);
+            check(center.ToArgb()==tint.ToArgb()&&bitmap.GetPixel(140,2).ToArgb()==title.ToArgb()&&
+              Math.Abs(tint.R-title.R)+Math.Abs(tint.G-title.G)+Math.Abs(tint.B-title.B)>180,
+              "bright three-pixel pulse uses its own palette and has clear contrast: "+palette.Key);
+          }
+        }finally{UiPalette.Current=original;}
+      }
+      using(var bitmap=new Bitmap(290,54))
+      using(var g=Graphics.FromImage(bitmap)){
+        int[] end=new int[2];
+        for(int i=0;i<end.Length;i++){
+          g.Clear(Color.Black);ModeTile.PaintHover(g,290,54,.25+i*.23);
+          for(int x=0;x<290;x++)if(bitmap.GetPixel(x,49).ToArgb()!=Color.Black.ToArgb())end[i]=x;
+        }
+        check(end[0]>40&&end[1]>end[0]+40&&end[1]<276,"mode hover pulse moves across the card without crossing its inset");
+      }
+      var work=Screen.FromControl(form).WorkingArea;
+      form.Bounds=new Rectangle(work.Left+25,work.Top+25,666,540);
+      Application.DoEvents();
+      var bar=form.Controls.Find("KotTitleBar",true).Single();
+      var inside=form.Controls.Find("SettingsScroll",true).Single();
+      SendMessage(form.Handle,0x0200,IntPtr.Zero,IntPtr.Zero);
+      check(form.Cursor==Cursors.Default&&inside.Cursor==Cursors.Default,"edge hover cursor never leaks into child controls");
+      Func<string,Button> action=name=>(Button)form.Controls.Find(name,true).Single();
+      var close=action("CloseWindow");
+      var maximize=action("MaximizeWindow");
+      var minimize=action("MinimizeWindow");
+      check(new[]{minimize,maximize,close}.All(b=>b.Width>=30&&b.Height>=24&&FullyReachable(form,b))
+        &&minimize.Right==maximize.Left&&maximize.Right==close.Left,"title buttons visibly fill separate hit targets");
+      Func<Point,int> hit=p=>SendMessage(form.Handle,0x0084,IntPtr.Zero,(IntPtr)((p.X&0xffff)|(p.Y<<16))).ToInt32();
+      check(hit(bar.PointToScreen(new Point(90,15)))==1,"custom drag area receives client mouse events");
+      check(hit(close.PointToScreen(new Point(15,15)))==1,"custom close receives client clicks");
+      var bounds=form.Bounds;
+      maximize.PerformClick();Application.DoEvents();
+      check(form.WindowState==FormWindowState.Maximized&&maximize.AccessibleName=="Восстановить","custom maximize changes its action");
+      var client=form.RectangleToScreen(form.ClientRectangle);
+      check(form.Bounds==work&&client==work,
+        "maximized custom title stays inside working area "+client+" vs "+work);
+      maximize.PerformClick();Application.DoEvents();
+      check(form.WindowState==FormWindowState.Normal&&form.Bounds==bounds,"custom restore keeps normal bounds: "+form.Bounds+" vs "+bounds);
+      minimize.PerformClick();Application.DoEvents();
+      check(form.WindowState==FormWindowState.Minimized,"custom minimize keeps native minimizing");
+      form.WindowState=FormWindowState.Normal;Application.DoEvents();
+      close.PerformClick();Application.DoEvents();
+      check(form.IsDisposed,"custom close routes through the existing close handler");
     }
 
     static void RunCases(Action<bool,string> check,string app,string temp,int[] dpi,string[] labels,Size[] sizes){
@@ -53,6 +229,13 @@ namespace KOT {
         form.Opacity=0;
         form.Show();
         Application.DoEvents();
+        check(!form.Controls.Find("LocationPicker",true)[0].Visible,"location controls hidden outside dynamic mode");
+        form.SelectSolarPreview(53.1959,50.1002);
+        Application.DoEvents();
+        form.LayoutForTest(new Size(1278,962),96);
+        Application.DoEvents();
+        check(!form.Controls.Find("SettingsVertical",true)[0].Visible,
+          "dynamic layout fits the reported 1278x962 client without a stray scrollbar");
         for(int i=0;i<sizes.Length;i++){
           form.LayoutForTest(sizes[i],dpi[i]);
           Application.DoEvents();
@@ -61,23 +244,60 @@ namespace KOT {
           var cards=controls.OfType<ViewCard>().ToArray();
           var modes=controls.OfType<ModeTile>().ToArray();
           var phases=controls.OfType<PhaseTile>().ToArray();
-          var options=controls.OfType<CheckBox>().ToArray();
-          var named=new[]{"Latitude","Longitude","ExampleLocation","ApplyLook","LookStatus"}
+          var options=controls.OfType<CheckBox>().Where(c=>c.Visible).ToArray();
+          var named=new[]{"Latitude","Longitude","LocationCoordinates","LocationTimeZone","LocationCity","ApplyLook","LookStatus"}
             .Select(name=>controls.SingleOrDefault(c=>c.Name==name)).ToArray();
           var scroll=controls.OfType<Panel>().Single(c=>c.Name=="SettingsScroll");
-          var vertical=controls.OfType<VScrollBar>().Single(c=>c.Name=="SettingsVertical");
+          var vertical=controls.OfType<KotScrollBar>().Single(c=>c.Name=="SettingsVertical");
           check(!scroll.AutoScroll&&!scroll.HorizontalScroll.Visible&&!controls.OfType<HScrollBar>().Any(c=>c.Visible),
             "settings never overflow horizontally at "+labels[i]+" viewport="+scroll.Bounds);
           check((i>1||vertical.Visible),"small settings expose vertical scrolling at "+labels[i]);
           check(!controls.OfType<Label>().Any(c=>c.Text=="Пульт оформления"),"removed subtitle at "+labels[i]);
           check(cards.Length==2&&modes.Length==3&&phases.Length==4&&options.Length==2&&named.All(c=>c!=null),
             "all required settings are present at "+labels[i]);
+          foreach(string field in new[]{"Latitude","Longitude"}){
+            var native=(TextBox)controls.Single(c=>c.Name==field);
+            check(native.Parent is KotCoordinateField&&native.BorderStyle==BorderStyle.None&&
+                  native.Parent.ClientRectangle.Contains(native.Bounds),"styled coordinate retains an unclipped native editor at "+labels[i]);
+          }
+          check(options.All(c=>c is KotCheckBox),"appearance checkboxes use KOT visuals at "+labels[i]);
           var current=cards.Single(c=>c.Name=="CurrentPreview");
           var target=cards.Single(c=>c.Name=="TargetPreview");
           check(i<=1 ? current.Top<target.Top : current.Left<target.Left&&current.Top==target.Top,
             "preview layout follows available width at "+labels[i]);
           check(i<=1 ? phases.Select(c=>c.Top).Distinct().Count()>1 : phases.Select(c=>c.Top).Distinct().Count()==1,
             "phase grid follows available width at "+labels[i]);
+          int headerLeft=current.PointToScreen(Point.Empty).X;
+          var nav=controls.Single(c=>c.Name=="AppearanceTab");
+          if(i==3){
+            int gap=modes.Min(c=>c.PointToScreen(Point.Empty).Y)-nav.PointToScreen(new Point(0,nav.Height)).Y;
+            check(nav.Width>=165&&nav.Height>=38&&gap>=24,"primary tabs are enlarged and separate from mode buttons");
+          }
+          var brand=controls.Single(c=>c.Name=="SettingsBrand");
+          var close=controls.Single(c=>c.Name=="CloseWindow");
+          var titleBand=controls.Single(c=>c.Name=="KotTitleBar");
+          int headerRight=titleBand.PointToScreen(new Point(titleBand.Width,0)).X;
+          check(Math.Abs(nav.PointToScreen(Point.Empty).X-headerLeft)<=1&&
+                Math.Abs(brand.PointToScreen(new Point(brand.Padding.Left,0)).X-headerLeft)<=4&&
+                Math.Abs(close.PointToScreen(new Point(close.Width,0)).X-headerRight)<=1,
+                "brand and tabs align with previews while title controls stay at the window edge at "+labels[i]+" "+headerLeft+"/"+nav.PointToScreen(Point.Empty).X+
+                " "+headerRight+"/"+close.PointToScreen(new Point(close.Width,0)).X);
+          if(i==3){
+            using(var brandFrame=new Bitmap(brand.Width,brand.Height)){
+              brand.DrawToBitmap(brandFrame,brand.ClientRectangle);
+              int lit=0;
+              for(int y=0;y<brand.Height;y++)for(int x=0;x<Math.Min(brand.Width,340);x++)
+                if(brandFrame.GetPixel(x,y).R>180)lit++;
+              check(lit>100,"wide window actually paints the KOT header text");
+            }
+          }
+          var locationButton=controls.Single(c=>c.Name=="LocationCoordinates");
+          var primary=controls.Single(c=>c.Name=="ApplyLook");
+          var autostart=options.Single(c=>c.Name=="StartWithWindows");
+          var motion=options.Single(c=>c.Name=="LiveWallpaper");
+          check(locationButton.Width<=Math.Round(127*dpi[i]/96.0)&&primary.Width<=Math.Round(262*dpi[i]/96.0),
+                "compact buttons at "+labels[i]);
+          check(motion.Left-autostart.Left<=Math.Round(235*dpi[i]/96.0),"appearance options stay grouped at "+labels[i]);
           var controlsToReach=cards.Cast<Control>().Concat(modes).Concat(phases).Concat(options).Concat(named).ToArray();
           for(int item=0;item<controlsToReach.Length;item++){
             var control=controlsToReach[item];
@@ -96,6 +316,31 @@ namespace KOT {
           }
         }
         form.Close();
+      }
+      using(var form=new MainForm(new Session(new ReadOnlyLook(),app,temp),app,false,true)){
+        form.Opacity=0;
+        form.Show();
+        Application.DoEvents();
+        var card=(ViewCard)form.Controls.Find("CurrentPreview",true).Single();
+        var picture=form.Controls.Find("WallpaperPreview",true).First(c=>card.Contains(c));
+        form.LayoutForTest(new Size(1160,820),96);
+        string image=Path.Combine(temp,"preview.png");
+        Directory.CreateDirectory(temp);
+        using(var sample=new Bitmap(180,320)){
+          using(var paint=Graphics.FromImage(sample))paint.Clear(Color.Orange);
+          sample.Save(image,System.Drawing.Imaging.ImageFormat.Png);
+        }
+        card.Present(new WallpaperView{Path=image,Background=Color.Black},"",false);
+        using(var rendered=new Bitmap(picture.Width,picture.Height)){
+          picture.DrawToBitmap(rendered,picture.ClientRectangle);
+          check(rendered.GetPixel(1,picture.Height/2).ToArgb()==MainForm.Panel.ToArgb(),
+            "wide current preview margins blend into the card instead of using the Windows background (pixel "+rendered.GetPixel(1,picture.Height/2)+")");
+          check(rendered.GetPixel(picture.Width/2,picture.Height/2).R>200,"preview keeps the artwork");
+        }
+        card.Present(new WallpaperView{Background=Color.Black},"",false);
+        check(picture.BackColor==Color.Black,"an actual solid black desktop is still shown as black");
+        File.Delete(image);
+        CheckTitle(form,check);
       }
     }
   }

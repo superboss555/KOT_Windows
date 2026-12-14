@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -41,7 +41,49 @@ namespace KOT {
     static void Reject(Action a,string name) {
       try{a();}catch(Exception){checks++;return;}throw new Exception(name);
     }
+    static void CheckUninstall(){
+      string fixture=Path.Combine(Path.GetTempPath(),"KOT-uninstall-test-"+Guid.NewGuid().ToString("N"));
+      string root=Path.Combine(fixture,"app"),data=Path.Combine(fixture,"data");
+      string assets=Path.Combine(root,"assets","neon-v9","lockscreen-ring");
+      Directory.CreateDirectory(assets);Directory.CreateDirectory(data);
+      string exe=Path.Combine(root,Updates.ApplicationName);
+      string img=Path.Combine(assets,"day.jpg");
+      string backup=Path.Combine(data,LockScreenSync.BackupFile),stock=Path.Combine(fixture,"default.jpg");
+      string unrelated=Path.Combine(root,"keep.txt"),unrelatedData=Path.Combine(data,"keep.txt");
+      try{
+        foreach(var file in new[]{exe,img,unrelated,unrelatedData,stock})File.WriteAllText(file,"test");
+        Check(LockScreenSync.RestoreSource(img,data,stock)==stock,"legacy KOT lock screen falls back to Windows image");
+        Check(LockScreenSync.RestoreSource(stock,data,stock)==null,"non-KOT lock screen is left alone");
+        try{Console.WriteLine("Current lock screen owned by KOT: "+LockScreenSync.IsKotImage(LockScreenSync.ReadImage()));}
+        catch(Exception ex){Console.WriteLine("Lock screen read: "+ex.GetType().Name);}
+        File.WriteAllText(backup,"backup");
+        Check(LockScreenSync.RestoreSource(img,data,stock)==backup,"saved lock screen is preferred over fallback");
+        var mutex=@"Local\KOT.Uninstall.Test."+Guid.NewGuid().ToString("N");
+        var script=Uninstaller.Prepare(root,data,0,mutex);
+        // A base-mode settings file may be written after uninstall preparation.
+        File.WriteAllText(Path.Combine(data,"settings.json"),"base");
+        using(var process=Uninstaller.Launch(script))
+          Check(process.WaitForExit(18000)&&process.ExitCode==0,"real cleanup helper completes on an isolated fixture");
+        Check(!File.Exists(exe)&&!File.Exists(img)&&!File.Exists(backup)&&!File.Exists(Path.Combine(data,"settings.json")),
+          "cleanup removes app assets and settings");
+        Check(File.Exists(unrelated)&&File.Exists(unrelatedData)&&File.Exists(stock),
+          "cleanup leaves unrelated files and recovery source untouched");
+      }finally{Directory.Delete(fixture,true);}
+    }
+
     [STAThread] static int Main(string[] args) {
+      if(args.Length==1&&args[0]=="--uninstall-test"){
+        CheckUninstall();Console.WriteLine("Uninstall: {0} checks passed.",checks);return 0;
+      }
+      if(args.Length==3&&args[0]=="--updates-worker")
+        return UpdateInstall.RunHelper(Int32.Parse(args[1]),args[2]);
+      if(args.Length==1&&args[0]=="--updates"){
+        UpdateTests.Run(Check);Console.WriteLine("Updates: {0} checks passed.",checks);return 0;
+      }
+      if(args.Length==1&&args[0]=="--updates-live"){
+        var result=Updates.Check(AppDomain.CurrentDomain.BaseDirectory,ReleaseInfo.Version);
+        Console.WriteLine(result==null?"GitHub check: no newer stable release.":"GitHub check: "+result.Tag);return 0;
+      }
       if(args.Length==3&&args[0]=="--window-state"){
         using(var process=System.Diagnostics.Process.GetProcessById(Int32.Parse(args[1]))){
           var handle=process.MainWindowHandle;
@@ -598,19 +640,74 @@ namespace KOT {
         using(var form=new MainForm(manager,folder,false,true,()=>fixedClock)){
           form.ShowInTaskbar=false;form.Opacity=0;form.Show();Application.DoEvents();
           var dynamicButton=(Button)form.Controls.Find("ModeDynamic",true)[0];
-          var sample=(Button)form.Controls.Find("ExampleLocation",true)[0];
+          var chooseCoords=(Button)form.Controls.Find("LocationCoordinates",true)[0];
+          var chooseCity=(Button)form.Controls.Find("LocationCity",true)[0];
+          var chooseZone=(Button)form.Controls.Find("LocationTimeZone",true)[0];
+          var cities=(ComboBox)form.Controls.Find("CityPicker",true)[0];
+          var zones=(ComboBox)form.Controls.Find("TimeZonePicker",true)[0];
           var apply=(Button)form.Controls.Find("ApplyLook",true)[0];
           Check(form.Controls.Find("SolarDemo",true).Length==0&&form.Controls.Find("SolarDemoTime",true).Length==0,"dynamic mode has no demo controls");
           var latitude=(TextBox)form.Controls.Find("Latitude",true)[0];
           var status=(Label)form.Controls.Find("LookStatus",true)[0];
           dynamicButton.PerformClick();
-          Check(sample.Enabled&&apply.Enabled,"setup actions reachable from actual dynamic tile");
+          Check(chooseCoords.Visible&&chooseZone.Visible&&chooseCity.Visible&&apply.Enabled,"all setup choices reachable from dynamic tile");
           apply.PerformClick();
           Check(windows.Applies==0&&status.Text.Length>0&&latitude.Focused,"missing coordinates show setup guidance, no system writes");
-          sample.PerformClick();
-          Check(latitude.Text.Length>0&&windows.Applies==0,"explicit sample fills fields without applying");
+          chooseCity.PerformClick();
+          Check(cities.Visible&&!zones.Visible&&!latitude.Visible,"city picker hides coordinates and time zones");
+          var samara=Array.Find(LocationCatalog.Cities,p=>p.Id=="samara");
+          cities.SelectedItem=samara;
+          Check(form.PreviewPath==Looks.ImagePath(folder,Sun.At(fixedClock,samara.Latitude,samara.Longitude))&&windows.Applies==0,"city updates preview only");
+          Check(latitude.Text=="53.1959"&&((SolarPlace)zones.SelectedItem).Id=="Russia Time Zone 3","city sets coordinates and its Windows time zone");
+          string cityPreview=form.PreviewPath;
+          chooseZone.PerformClick();
+          Check(!cities.Visible&&zones.Visible&&!latitude.Visible,"zone picker hides both other inputs");
+          Check(zones is KotDropDown&&cities is KotDropDown,"both location menus use KOT controls");
+          using(var image=new Bitmap(zones.Width,zones.Height)){
+            zones.DrawToBitmap(image,zones.ClientRectangle);
+            Check(image.GetPixel(zones.Width-6,zones.Height/2).ToArgb()==Color.FromArgb(36,27,63).ToArgb(),
+              "custom arrow well covers the white operating system button");
+          }
+          var samaraZone=Array.Find(LocationCatalog.Zones,p=>p.Id=="Russia Time Zone 3");
+          Check(samaraZone!=null&&LocationCatalog.Zones.Length>=100&&Array.TrueForAll(LocationCatalog.Zones,p=>Session.ValidLocation(p.Latitude,p.Longitude)),
+            "Windows zones have valid offline reference points");
+          Console.WriteLine("Location catalog: {0} Windows time zones, {1} Russian cities.",LocationCatalog.Zones.Length,LocationCatalog.Cities.Length);
+          Check(form.PreviewPath==cityPreview&&latitude.Text=="53.1959","viewing the zone form does not change the calculation point");
+          var kaliningrad=Array.Find(LocationCatalog.Zones,p=>p.Id=="Kaliningrad Standard Time");
+          zones.SelectedItem=kaliningrad;
+          var zoneNote=(Label)form.Controls.Find("TimeZoneHint",true)[0];
+          var kaliningradCity=(SolarPlace)cities.SelectedItem;
+          Check(kaliningradCity!=null&&kaliningradCity.Id=="kaliningrad"&&latitude.Text=="54.7104"&&
+                zoneNote.Text.Contains("Калининград")&&form.PreviewPath==Looks.ImagePath(folder,Sun.At(fixedClock,kaliningradCity.Latitude,kaliningradCity.Longitude)),
+            "time zone fills the known reference city and matching coordinates");
+          var london=Array.Find(LocationCatalog.Zones,p=>p.Id=="GMT Standard Time");
+          zones.SelectedItem=london;
+          Check(cities.SelectedIndex==-1&&latitude.Text=="51.50833","a foreign time zone does not invent a Russian city");
+          chooseCoords.PerformClick();
+          Check(latitude.Visible&&!cities.Visible&&!zones.Visible,"coordinates hide both lists");
+          form.SelectSolarPreview(53.1959,50.1002);
+          Check(((SolarPlace)cities.SelectedItem).Id=="samara"&&((SolarPlace)zones.SelectedItem).Id==samaraZone.Id,
+            "manual Samara coordinates fill both selectors");
           Check(form.PreviewPath==Looks.ImagePath(folder,Phase.Dawn),"preview uses the current clock");
           latitude.Text=latitude.Text.Replace('.',',');
+          string typed=latitude.Text;
+          Color fieldBackground=latitude.BackColor;
+          Check(latitude.Focus()&&latitude.Focused,"clicking a coordinate field can start editing");
+          Check(latitude.BackColor==fieldBackground,"coordinate editor uses the same surface color while typing");
+          Message inField=Message.Create(latitude.Parent.Handle,0x201,IntPtr.Zero,IntPtr.Zero);
+          Application.FilterMessage(ref inField);
+          Check(latitude.Focused,"clicking within the coordinate field keeps focus");
+          Message empty=Message.Create(form.Handle,0x201,IntPtr.Zero,IntPtr.Zero);
+          Application.FilterMessage(ref empty);
+          Check(!latitude.Focused&&latitude.Text==typed&&windows.Applies==0,"blank click removes edit focus without changing or applying inputs");
+          using(var view=new Bitmap(latitude.Parent.Width,latitude.Parent.Height)){
+            latitude.Parent.DrawToBitmap(view,latitude.Parent.ClientRectangle);
+            int y=latitude.Top+latitude.Height/2;
+            Check(view.GetPixel(latitude.Right-3,y).ToArgb()==view.GetPixel(latitude.Left-2,y).ToArgb(),
+              "blank click leaves no dark strip behind the coordinate text");
+          }
+          Check(latitude.Focus()&&latitude.SelectionStart<=latitude.Text.Length,"coordinate field can be focused again");
+          Application.FilterMessage(ref empty);
           apply.PerformClick();
           Check(manager.Config.Mode==Mode.Dynamic&&manager.Config.HasLocation&&windows.Applies==1,"actual apply button saves dynamic mode");
           Check(windows.Last==Phase.Dawn,"apply uses current clock");
@@ -620,6 +717,25 @@ namespace KOT {
           Check(windows.Last==Phase.Dusk&&windows.Applies==3,"running dynamic advances to dusk");
           manager.Tick(fixedClock.AddHours(16));
           Check(windows.Last==Phase.Night&&windows.Applies==4,"running dynamic advances to night");
+          chooseZone.PerformClick();zones.SelectedItem=kaliningrad;zones.SelectedItem=samaraZone;apply.PerformClick();
+          var reopened=new Session(windows,folder,root);
+          Check(reopened.Config.Location.Source==LocationSource.TimeZone&&reopened.Config.Location.Authority==LocationSource.TimeZone&&
+            reopened.Config.Location.TimeZoneId==samaraZone.Id&&reopened.Config.Latitude==samara.Latitude&&reopened.Config.Longitude==samara.Longitude,
+            "applied zone and coordinates survive reopening settings");
+          manager.Tick(fixedClock.AddHours(5));
+          Check(manager.Config.Location.Source==LocationSource.TimeZone,"automatic scene tick preserves the input form selection");
+          chooseCity.PerformClick();cities.SelectedItem=kaliningradCity;cities.SelectedItem=samara;apply.PerformClick();
+          Check(manager.Config.Location.Source==LocationSource.City&&manager.Config.Location.Authority==LocationSource.City&&manager.Config.Location.CityId==samara.Id&&
+            manager.Config.Latitude==samara.Latitude,"city saves one synchronized calculation point");
+          using(var reloaded=new MainForm(new Session(windows,folder,root),folder,false,true,()=>fixedClock)){
+            reloaded.Opacity=0;reloaded.Show();Application.DoEvents();
+            var city=(ComboBox)reloaded.Controls.Find("CityPicker",true)[0];
+            var reopenedLatitude=(TextBox)reloaded.Controls.Find("Latitude",true)[0];
+            Check(city.Visible&&!reopenedLatitude.Visible&&((SolarPlace)city.SelectedItem).Id=="samara","reopened UI shows only the saved picker");
+            ((Button)reloaded.Controls.Find("LocationCoordinates",true)[0]).PerformClick();
+            Check(reopenedLatitude.Visible&&reopenedLatitude.Text=="53.1959","switching back restores manual coordinates");
+            reloaded.Close();
+          }
           form.ExitKOT();
         }
         Console.WriteLine("Dynamic controls, apply and real phase changes: "+checks+" checks passed against a simulated Windows interface.");
@@ -773,7 +889,11 @@ namespace KOT {
         fake.FailNext=true;
         Reject(()=>opened.Select(Mode.Static,Phase.Day,false,0,0,day),"first app failure");
         Check(fake.Last==null&&fake.Restores==2&&!opened.HasBackup,"first failure restores original");
-      }finally{Directory.Delete(temp,true);}
+      }finally{
+        if(Path.GetDirectoryName(Path.GetFullPath(temp))==Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar)&&
+          Path.GetFileName(temp).StartsWith("KOT-test-",StringComparison.Ordinal))
+          UpdateTests.CleanFixture(temp);
+      }
       WallpaperLayoutTests.Run(Check);
       Console.WriteLine("Passed: "+checks);
       return 0;

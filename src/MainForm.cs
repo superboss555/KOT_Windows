@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Collections.Generic;
 using System.Globalization;
@@ -7,19 +7,20 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace KOT {
-  sealed class MainForm:Form {
+  sealed partial class MainForm:Form {
     internal static readonly Color Bg=Color.FromArgb(15,13,27), Panel=Color.FromArgb(26,21,43), Ink=Color.FromArgb(246,241,255),
       Muted=Color.FromArgb(182,167,214), Violet=Color.FromArgb(180,137,255), Acid=Color.FromArgb(241,249,135);
     static readonly string[] ModeNames={"Базовая","Статическая","Динамическая"};
     static readonly string[] ModeInfo={"Исходный вид","Один вид","Смена по солнцу"};
-    const double SampleLatitude=53.1959,SampleLongitude=50.1002;
+
     readonly Func<DateTimeOffset> clock;
     readonly Session session;
     readonly string app;
-    readonly TextBox latitude=new TextBox(),longitude=new TextBox();
+    readonly TextBox latitude=new TextBox{Name="Latitude"},longitude=new TextBox{Name="Longitude"};
+    readonly LocationPicker location;
     readonly Label modeHint, status;
-    readonly Button apply, example;
-    readonly CheckBox startup=new CheckBox(),motion=new CheckBox();
+    readonly Button apply;
+    readonly CheckBox startup=new KotCheckBox(),motion=new KotCheckBox();
     readonly ModeTile[] modes=new ModeTile[3];
     readonly PhaseTile[] phases=new PhaseTile[4];
     readonly ViewCard current=new ViewCard("СЕЙЧАС",Muted),draft=new ViewCard("ПОСЛЕ ПРИМЕНЕНИЯ",Acid);
@@ -29,6 +30,8 @@ namespace KOT {
     readonly WallpaperWorker desktop=new WallpaperWorker();
     readonly LockScreenSync lockScreen=new LockScreenSync();
     readonly ExplorerFocus explorerFocus;
+    readonly KotInputMode inputMode;
+    internal bool KeyboardFocusVisible {get{return inputMode!=null&&inputMode.Keyboard;}}
 #if KOT_SHELL_STYLE
     static readonly bool ShellStyleEnabled=true;
 #else
@@ -47,44 +50,82 @@ namespace KOT {
     string tickFault,activePreviewKey,displaySignature;
     bool liveWanted,liveAvailable;
     int tickRetryAt;
+    readonly TableLayoutPanel chrome=new ThemeChrome{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=new Padding(0)};
+    readonly Panel pages=new Panel{Dock=DockStyle.Fill,Margin=new Padding(0)};
+    readonly TableLayoutPanel navigation=Columns(3);
+    readonly Button themesTab=ActionButton("Темы",Panel,Ink);
+    readonly ThemePage themePage;
+    readonly string themePath;
+    readonly Dictionary<Control,Color[]> originalUiColors=new Dictionary<Control,Color[]>();
+    int pageIndex;
+    readonly Panel navBand=new Panel{Dock=DockStyle.Fill,Margin=new Padding(0)};
+    readonly Panel brandBand=new Panel{Dock=DockStyle.Fill,Margin=new Padding(0)};
+    readonly Label brand=LabelFor("KOT  /  WINDOWS",Acid);
+    readonly Button appearanceTab=ActionButton("Оформление",Panel,Ink),updatesTab=ActionButton("Обновления",Panel,Ink);
+    readonly UpdatePage updatePage;
     readonly Panel viewport=new Panel{Dock=DockStyle.Fill,Name="SettingsScroll"};
-    readonly VScrollBar vertical=new VScrollBar{Name="SettingsVertical",Visible=false,TabStop=false};
+    readonly KotScrollBar vertical=new KotScrollBar{Name="SettingsVertical",Visible=false,TabStop=false};
     readonly TableLayoutPanel dashboard=new TableLayoutPanel{ColumnCount=1,RowCount=8,Margin=new Padding(0),Name="SettingsLayout"};
-    readonly TableLayoutPanel modeStrip=Columns(3),compare=Columns(2),phaseStrip=Columns(4),loc=Columns(4),command=Columns(3);
-    readonly Label coordinateLabel=new Label{Text="Широта / долгота",Dock=DockStyle.Fill,
-      TextAlign=ContentAlignment.MiddleLeft,ForeColor=Muted,AutoEllipsis=true};
+    readonly TableLayoutPanel modeStrip=Columns(3),compare=Columns(2),phaseStrip=Columns(4),command=Columns(3);
+
     readonly Dictionary<Control,Font> baseFonts=new Dictionary<Control,Font>();
     readonly List<Font> scaledFonts=new List<Font>();
     int testDpi,layoutDpi,layoutWidth,layoutHeight;
-    bool arranging,layoutReady;
+    bool arranging,layoutReady,layoutSolar;
     string windowScreen;
 
 
-    public MainForm(Session session,string app,bool startHidden,bool testPreview=false,Func<DateTimeOffset> now=null) {
+    public MainForm(Session session,string app,bool startHidden,bool testPreview=false,Func<DateTimeOffset> now=null,string updateData=null) {
       this.app=app;this.session=session;this.testPreview=testPreview;this.clock=now??(()=>DateTimeOffset.Now);
+      UiPalette.Current=UiPalette.All[3];
+      string userData=updateData??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"KOT Windows");
+      themePath=testPreview&&updateData==null?null:Path.Combine(userData,"ui-theme.txt");
 #if KOT_SHELL_STYLE
-      explorerFocus=new ExplorerFocus();
       startSkin=new StartSkin(()=>activeCover!=null&&activeCover.IsCovering);
       shellDecor=new ShellDecor(()=>activeCover!=null&&activeCover.IsCovering);
       taskbarSkin=new TaskbarSkin(()=>activeCover!=null&&activeCover.IsCovering);
 #else
-      explorerFocus=null;startSkin=null;shellDecor=null;taskbarSkin=null;
+      startSkin=null;shellDecor=null;taskbarSkin=null;
 #endif
+      inputMode=new KotInputMode(this);
+      explorerFocus=testPreview?null:new ExplorerFocus(true);
       selectedMode=session.Config.Mode;fixedLook=session.Config.Fixed;
       Text="KOT Windows v"+ReleaseInfo.Version; BackColor=Bg;ForeColor=Ink;Font=new Font("Segoe UI",10);
+      FormBorderStyle=FormBorderStyle.None;
       StartPosition=FormStartPosition.Manual;AutoScaleMode=AutoScaleMode.None;ShowInTaskbar=true;
       FitWindow(Screen.FromPoint(Cursor.Position),true);
       if(startHidden)WindowState=FormWindowState.Minimized;
       shellIcon=Icon.ExtractAssociatedIcon(Application.ExecutablePath)??(Icon)SystemIcons.Application.Clone();Icon=shellIcon;
 
       var root=dashboard;
-      viewport.BackColor=root.BackColor=Bg;viewport.Controls.Add(root);viewport.Controls.Add(vertical);Controls.Add(viewport);
+      viewport.BackColor=root.BackColor=Bg;viewport.Controls.Add(root);viewport.Controls.Add(vertical);pages.Controls.Add(viewport);
       vertical.ValueChanged+=(s,e)=>dashboard.Top=-vertical.Value;
       viewport.MouseWheel+=ScrollSettings;
+      vertical.MouseWheel+=ScrollSettings;
       root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
       for(int i=0;i<8;i++)root.RowStyles.Add(new RowStyle(SizeType.Absolute,1));
-      var brand=LabelFor("KOT  /  WINDOWS",Acid);brand.Font=new Font("Segoe UI",25,FontStyle.Bold);
-      root.Controls.Add(brand,0,0);
+      brand.Name="SettingsBrand";brand.Font=new Font("Segoe UI",25,FontStyle.Bold);
+      brand.Margin=new Padding(0);
+      chrome.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+      chrome.RowStyles.Add(new RowStyle(SizeType.Absolute,32));
+      chrome.RowStyles.Add(new RowStyle(SizeType.Absolute,54));
+      chrome.RowStyles.Add(new RowStyle(SizeType.Absolute,60));
+      chrome.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+      AddTitleBar();
+      brandBand.Controls.Add(brand);
+      chrome.Controls.Add(brandBand,0,1);
+      navigation.Name="SettingsTabs";appearanceTab.Name="AppearanceTab";updatesTab.Name="UpdatesTab";
+      themesTab.Name="ThemesTab";
+      navigation.Controls.Add(appearanceTab,0,0);navigation.Controls.Add(themesTab,1,0);navigation.Controls.Add(updatesTab,2,0);
+      navigation.Dock=DockStyle.Left;
+      navBand.Controls.Add(navigation);
+      foreach(var tab in new[]{appearanceTab,themesTab,updatesTab})tab.Font=new Font("Segoe UI",11,FontStyle.Bold);
+      navBand.Paint+=(s,e)=>{
+        int y=navBand.ClientSize.Height-1,right=navBand.ClientSize.Width-navBand.Padding.Right;
+        if(y>=0&&right>navBand.Padding.Left)
+          using(var line=new Pen(UiPalette.Map(Color.FromArgb(65,48,92))))e.Graphics.DrawLine(line,navBand.Padding.Left+appearanceTab.Margin.Left,y,right-1,y);
+      };
+      chrome.Controls.Add(navBand,0,2);chrome.Controls.Add(pages,0,3);Controls.Add(chrome);
 
       for(int i=0;i<3;i++){
         Mode m=(Mode)i;
@@ -104,16 +145,8 @@ namespace KOT {
         phaseStrip.Controls.Add(phases[i],i,0);
       }
       root.Controls.Add(phaseStrip,0,4);
-      loc.Controls.Add(coordinateLabel,0,0);SetInput(latitude,"Широта");SetInput(longitude,"Долгота");
-      latitude.Name="Latitude";longitude.Name="Longitude";loc.Controls.Add(latitude,1,0);loc.Controls.Add(longitude,2,0);
-      example=ActionButton("Самара",Panel,Ink);example.Name="ExampleLocation";
-      example.Click+=(s,e)=>{
-        latitude.Text=SampleLatitude.ToString(CultureInfo.InvariantCulture);
-        longitude.Text=SampleLongitude.ToString(CultureInfo.InvariantCulture);
-        UpdatePreview(true);
-      };
-      loc.Controls.Add(example,3,0);
-      root.Controls.Add(loc,0,5);
+      location=new LocationPicker(latitude,longitude,session.Config);
+      root.Controls.Add(location,0,5);
 
       startup.Name="StartWithWindows";startup.Dock=DockStyle.Fill;startup.Text="Запускать вместе с Windows";startup.Checked=WindowsLook.StartsWithWindows;startup.ForeColor=Muted;
       startup.CheckedChanged+=(s,e)=>{if(busy)return;try{WindowsLook.SetStartup(startup.Checked,Application.ExecutablePath);}catch(Exception ex){busy=true;startup.Checked=!startup.Checked;busy=false;Notice(ex.Message,true);}};
@@ -123,29 +156,47 @@ namespace KOT {
       apply=ActionButton("Применить",Acid,Bg);apply.Name="ApplyLook";apply.Click+=(s,e)=>Apply();command.Controls.Add(apply,2,0);root.Controls.Add(command,0,6);
       status=LabelFor("",Muted);status.Name="LookStatus";status.AutoEllipsis=true;root.Controls.Add(status,0,7);
 
-      var menu=new ContextMenuStrip();
+      var menu=new ContextMenuStrip{Renderer=new KotMenuRenderer()};
+      titleBar.ContextMenuStrip=menu;
+      Disposed+=(s,e)=>menu.Dispose();
       menu.Items.Add("Открыть KOT Windows",null,(s,e)=>OpenWindow());
       menu.Items.Add("Вернуть исходный вид",null,(s,e)=>{selectedMode=Mode.Base;Apply();});
       menu.Items.Add(new ToolStripSeparator());
       menu.Items.Add("Перезапустить KOT",null,(s,e)=>RestartKOT());
       menu.Items.Add("Выйти из KOT",null,(s,e)=>ExitKOT());
+      menu.Items.Add("Удалить KOT Windows…",null,(s,e)=>UninstallKOT());
       tray=new NotifyIcon{Text="KOT Windows",Icon=shellIcon,ContextMenuStrip=menu,Visible=!testPreview};tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)OpenWindow();};
-      if(session.Config.HasLocation){
-        latitude.Text=session.Config.Latitude.ToString(CultureInfo.InvariantCulture);
-        longitude.Text=session.Config.Longitude.ToString(CultureInfo.InvariantCulture);
-      }
-      latitude.TextChanged+=(s,e)=>UpdatePreview(false);longitude.TextChanged+=(s,e)=>UpdatePreview(false);
+      updatePage=new UpdatePage(app,updateData??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"KOT Windows"),
+        testPreview,message=>{updatesTab.Text="Обновления •";tray.ShowBalloonTip(4500,"KOT Windows",message,ToolTipIcon.Info);},
+        ()=>!busy&&!exiting,ExitKOT);
+      pages.Controls.Add(updatePage);
+      themePage=new ThemePage(p=>SetUiPalette(p,true));
+      pages.Controls.Add(themePage);
+      themesTab.Click+=(s,e)=>ShowPage(1);
+      appearanceTab.Click+=(s,e)=>ShowUpdates(false);
+      updatesTab.Click+=(s,e)=>ShowUpdates(true);
+      tray.BalloonTipClicked+=(s,e)=>{if(updatesTab.Text.EndsWith("•",StringComparison.Ordinal)){OpenWindow();ShowUpdates(true);}};
+      ShowUpdates(false);
+      location.Changed+=()=>UpdatePreview(true);
       RefreshCurrent();
       Notice(CurrentStatus(),false);
       if(!testPreview){
         timer.Interval=5000;timer.Tick+=(s,e)=>{RefreshMonitorWallpapers();Tick();lockScreen.Poll();SyncLive();if(Visible&&WindowState!=FormWindowState.Minimized)RefreshCurrent();};timer.Start();
-        previewTimer.Interval=30;previewTimer.Tick+=(s,e)=>{if(Visible&&WindowState!=FormWindowState.Minimized){current.Frame();draft.Frame();}};previewTimer.Start();
+        previewTimer.Interval=30;previewTimer.Tick+=(s,e)=>{
+          if(Visible&&WindowState!=FormWindowState.Minimized){
+            current.Frame();draft.Frame();AnimateTitle();
+            if(pageIndex==0&&Form.ActiveForm==this&&SystemInformation.IsMenuAnimationEnabled)
+              foreach(var mode in modes)mode.AnimateHover();
+          }
+        };previewTimer.Start();
         Activated+=(s,e)=>BeginInvoke(new Action(()=>{if(Visible&&!IsDisposed&&WindowState!=FormWindowState.Minimized)RefreshCurrent();}));
       }
       Shown+=(s,e)=>{
         if(!testPreview){RefreshMonitorWallpapers();session.ObserveCurrentWallpaper(currentView.Path,clock());if(session.Config.Mode==Mode.Static)lockScreen.ObserveStaticStartup(app,currentView.Path);SetShellDecor(true);Tick();SyncLive();Notice(CurrentStatus(),false);}
       };
       RememberFonts(this);
+      RememberUiColors(this);
+      SetUiPalette(UiPalette.Read(themePath),false);
       layoutReady=true;
       viewport.Resize+=(s,e)=>LayoutDashboard();
       Shown+=(s,e)=>{if(!testPreview&&WindowState==FormWindowState.Normal)FitWindow(Screen.FromControl(this),false);LayoutDashboard();};
@@ -154,13 +205,73 @@ namespace KOT {
         if(!exiting&&e.CloseReason==CloseReason.UserClosing&&!testPreview){e.Cancel=true;Hide();return;}
         timer.Stop();previewTimer.Stop();desktop.Stop();tray.Visible=false;
       };
-      Disposed+=(s,e)=>{timer.Dispose();previewTimer.Dispose();desktop.Dispose();lockScreen.Dispose();if(explorerFocus!=null)explorerFocus.Dispose();if(startSkin!=null)startSkin.Dispose();if(shellDecor!=null)shellDecor.Dispose();if(taskbarSkin!=null)taskbarSkin.Dispose();tray.Dispose();shellIcon.Dispose();foreach(var f in scaledFonts)f.Dispose();};
+      Disposed+=(s,e)=>{inputMode.Dispose();timer.Dispose();previewTimer.Dispose();desktop.Dispose();lockScreen.Dispose();if(explorerFocus!=null)explorerFocus.Dispose();if(startSkin!=null)startSkin.Dispose();if(shellDecor!=null)shellDecor.Dispose();if(taskbarSkin!=null)taskbarSkin.Dispose();tray.Dispose();shellIcon.Dispose();foreach(var f in scaledFonts)f.Dispose();};
     }
 
+    void ShowUpdates(bool show){ShowPage(show?2:0);}
+    void ShowPage(int index){
+      pageIndex=index;
+      var next=index==0?(Control)viewport:index==1?themePage:(Control)updatePage;
+      // Reveal the next page before removing the previous one, with no empty background in between.
+      next.BringToFront();
+      next.Show();
+      if(index==0)LayoutDashboard();
+      foreach(Control page in pages.Controls)if(page!=next)page.Hide();
+      if(index==2)updatesTab.Text="Обновления";
+      StyleNavigation();
+    }
+    void StyleNavigation(){
+      var tabs=new[]{appearanceTab,themesTab,updatesTab};
+      for(int i=0;i<tabs.Length;i++){
+        var tab=(KotButton)tabs[i];bool active=i==pageIndex;
+        tab.BackColor=UiPalette.Map(active?Color.FromArgb(57,37,86):Panel);
+        tab.ForeColor=UiPalette.Map(active?Ink:Muted);
+        tab.TabSelected=active;tab.Invalidate();
+      }
+    }
+    void RememberUiColors(Control owner){
+      if(!(owner is PictureBox))originalUiColors[owner]=new[]{owner.BackColor,owner.ForeColor};
+      foreach(Control child in owner.Controls)RememberUiColors(child);
+    }
+    void SetUiPalette(UiPalette palette,bool save){
+      if(save&&themePath!=null){
+        try{Directory.CreateDirectory(Path.GetDirectoryName(themePath));File.WriteAllText(themePath,palette.Key);}
+        catch(IOException ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
+        catch(UnauthorizedAccessException ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
+      }
+      UiPalette.Current=palette;
+      SuspendLayout();
+      try{
+        foreach(var entry in originalUiColors){
+          var c=entry.Key;
+          c.BackColor=UiPalette.Map(entry.Value[0]);c.ForeColor=UiPalette.Map(entry.Value[1]);
+          var field=c as KotCoordinateField;if(field!=null)field.RefreshStyle();
+          if(c is ViewCard||c is UpdateSurface)KotGeometry.ClipPanel(c,15);
+        }
+        if(UiThemeArt.Active(palette)){
+          chrome.BackColor=palette.Poster;
+          // One composition, visible through the header and page margins.
+          brandBand.BackColor=brand.BackColor=navBand.BackColor=pages.BackColor=
+            viewport.BackColor=themePage.BackColor=updatePage.BackColor=Color.Transparent;
+          if(UiThemeArt.HasBadge(palette))brand.ForeColor=palette.Background;
+          if(palette.Key=="nightcity"){
+            dashboard.BackColor=compare.BackColor=modeHint.BackColor=status.BackColor=command.BackColor=
+              phaseStrip.BackColor=startup.BackColor=motion.BackColor=Color.Transparent;
+            location.ShowBackdrop();
+          }
+        }
+        current.ApplyUiTheme();draft.ApplyUiTheme();
+        location.StyleSources();updatePage.ApplyUiTheme();
+        themePage.Mark(palette);StyleNavigation();
+        Invalidate(true);
+      }finally{ResumeLayout(false);}
+    }
     internal void SelectPreview(Phase p){selectedMode=Mode.Static;fixedLook=p;UpdatePreview(true);}
     internal void SelectSolarPreview(double lat,double lon){
-      latitude.Text=lat.ToString(CultureInfo.InvariantCulture);longitude.Text=lon.ToString(CultureInfo.InvariantCulture);
-      selectedMode=Mode.Dynamic;UpdatePreview(true);
+      selectedMode=Mode.Dynamic;location.Choose(LocationSource.Coordinates);
+      latitude.Text=lat.ToString(CultureInfo.InvariantCulture);
+      longitude.Text=lon.ToString(CultureInfo.InvariantCulture);
+      UpdatePreview(true);
     }
     internal string PreviewPath {get{return draft.WallpaperPath;}}
     internal string CurrentPath {get{return current.WallpaperPath;}}
@@ -225,30 +336,53 @@ namespace KOT {
         for(int i=0;i<rows;i++)panel.RowStyles.Add(new RowStyle(SizeType.Percent,100f/rows));
       }finally{panel.ResumeLayout(false);}
     }
+    static void FixedColumn(TableLayoutPanel panel,int column,int width){
+      panel.ColumnStyles[column].SizeType=SizeType.Absolute;
+      panel.ColumnStyles[column].Width=width;
+    }
     static int[] Positions(int length){var result=new int[length];for(int i=0;i<length;i++)result[i]=i;return result;}
-    static int[] LayoutRows(int w,int h){
+    static int[] LayoutRows(int w,int height,bool solar,int dpi){
       bool compact=w<690,tiny=w<440;
-      int preview=compact?Math.Max(360,Math.Min(520,h-360)):Math.Max(204,Math.Min(560,h-397));
-      return new[]{58,tiny?160:63,compact?46:30,preview,compact?144:92,compact?75:40,
+      int[] rows={0,tiny?160:63,compact?46:30,0,compact?144:92,solar?111:0,
         tiny?122:compact?82:46,compact?42:32};
+      for(int i=0;i<rows.Length;i++)rows[i]=Px(rows[i],dpi);
+      // Size the previews after reserving the actual height of the controls and padding.
+      rows[3]=Math.Max(Px(compact?360:180,dpi),
+        Math.Min(Px(compact?520:560,dpi),height-LayoutHeight(rows,dpi)));
+      return rows;
     }
     static int LayoutHeight(int[] rows,int dpi){
       int height=Px(14,dpi)+Px(10,dpi);
-      foreach(int row in rows)height+=Px(row,dpi);
+      foreach(int row in rows)height+=row;
       return height;
+    }
+    int chromeDpi;
+    void LayoutChrome(int dpi){
+      if(dpi==chromeDpi)return;
+      chromeDpi=dpi;
+      chrome.RowStyles[0].Height=Px(32,dpi);
+      chrome.RowStyles[1].Height=Px(54,dpi);
+      chrome.RowStyles[2].Height=Px(60,dpi);
+      SizeTitleButtons(dpi);
+
+      updatePage.SetDpi(dpi);themePage.SetDpi(dpi);
     }
     void LayoutDashboard(){
       if(!layoutReady||arranging||viewport.Width<=0||viewport.Height<=0)return;
       int dpi=SettingDpi();
-      if(dpi==layoutDpi&&layoutWidth==viewport.Width&&layoutHeight==viewport.Height)return;
+      bool solar=selectedMode==Mode.Dynamic;
+      if(dpi==layoutDpi&&layoutWidth==viewport.Width&&layoutHeight==viewport.Height&&layoutSolar==solar)return;
+      layoutSolar=solar;
       arranging=true;dashboard.SuspendLayout();
       int previousScroll=vertical.Value;
       try{
-        if(dpi!=layoutDpi){ScaleFonts(dpi);current.PrepareTypography(dpi);draft.PrepareTypography(dpi);}
+                if(dpi!=layoutDpi){ScaleFonts(dpi);current.PrepareTypography(dpi);draft.PrepareTypography(dpi);}
+        LayoutChrome(dpi);
+
         layoutDpi=dpi;layoutWidth=viewport.Width;layoutHeight=viewport.Height;
-        int h=(int)(layoutHeight*96.0/dpi),w=(int)(layoutWidth*96.0/dpi);
+        int w=(int)(Math.Min(Px(1420,dpi),layoutWidth)*96.0/dpi);
         int scroll=0;
-        if(LayoutHeight(LayoutRows(w,h),dpi)>layoutHeight){
+        if(LayoutHeight(LayoutRows(w,layoutHeight,solar,dpi),dpi)>layoutHeight){
           scroll=Px(20,dpi);
           try{scroll=Math.Max(scroll,GetSystemMetricsForDpi(2,(uint)dpi)+2);}catch(EntryPointNotFoundException){}
         }
@@ -256,14 +390,26 @@ namespace KOT {
         int width=Math.Min(Px(1420,dpi),available);
         w=(int)(width*96.0/dpi);
         bool compact=w<690,tiny=w<440;
-        int[] heights=LayoutRows(w,h);
+        int[] heights=LayoutRows(w,layoutHeight,solar,dpi);
         dashboard.Padding=new Padding(Px(w<420?10:22,dpi),Px(14,dpi),Px(w<420?10:22,dpi),Px(10,dpi));
-        for(int i=0;i<heights.Length;i++)dashboard.RowStyles[i].Height=Px(heights[i],dpi);
+        for(int i=0;i<heights.Length;i++)dashboard.RowStyles[i].Height=heights[i];
         Arrange(modeStrip,modes,tiny?new[]{100f}:new[]{33.34f,33.33f,33.33f},Positions(3),null,tiny?3:1);
         Arrange(compare,new Control[]{current,draft},compact?new[]{100f}:new[]{50f,50f},Positions(2),null,compact?2:1);
         Arrange(phaseStrip,phases,compact?new[]{50f,50f}:new[]{25f,25f,25f,25f},Positions(4),null,compact?2:1);
-        Arrange(loc,new Control[]{coordinateLabel,latitude,longitude,example},compact?new[]{55f,45f}:new[]{29f,19f,19f,33f},compact?new[]{0,2,3,1}:Positions(4),null,compact?2:1);
-        Arrange(command,new Control[]{startup,motion,apply},tiny?new[]{100f}:compact?new[]{58f,42f}:new[]{37f,28f,35f},tiny?Positions(3):compact?new[]{0,1,2}:Positions(3),compact&&!tiny?new[]{1,1,2}:null,tiny?3:compact?2:1);
+        location.ScaleLayout(dpi);
+
+        var commands=new Control[]{startup,motion,apply};
+        if(tiny)Arrange(command,commands,new[]{100f},Positions(3),null,3);
+        else if(compact){
+          Arrange(command,commands,new[]{50f,50f},new[]{0,1,2},new[]{1,1,2},2);
+          FixedColumn(command,0,Px(233,dpi));
+        }else{
+          Arrange(command,commands,new[]{25f,25f,25f,25f},new[]{0,1,3},null,1);
+          FixedColumn(command,0,Px(233,dpi));FixedColumn(command,1,Px(132,dpi));
+          FixedColumn(command,3,Px(267,dpi));
+        }
+        apply.Anchor=tiny?AnchorStyles.Left:AnchorStyles.Right;
+        apply.Size=new Size(Math.Min(Px(261,dpi),Math.Max(Px(150,dpi),width-dashboard.Padding.Horizontal-Px(8,dpi))),Px(36,dpi));
         int total=LayoutHeight(heights,dpi);
         bool needsScroll=total>layoutHeight;
         vertical.Visible=needsScroll;
@@ -273,9 +419,17 @@ namespace KOT {
           vertical.LargeChange=Math.Max(1,layoutHeight);
           vertical.SmallChange=Px(32,dpi);
           vertical.Value=Math.Min(previousScroll,Math.Max(0,total-layoutHeight));
+          vertical.Invalidate();
           vertical.BringToFront();
         }else vertical.Value=0;
         dashboard.SetBounds((available-width)/2,-vertical.Value,width,total);
+        int left=dashboard.Left+dashboard.Padding.Left+current.Margin.Left;
+        int right=layoutWidth-dashboard.Right+dashboard.Padding.Right+draft.Margin.Right;
+        brandBand.Padding=new Padding(Math.Max(0,left-4),0,0,0);
+        navBand.Padding=new Padding(Math.Max(0,left-appearanceTab.Margin.Left),Px(2,dpi),right,Px(12,dpi));
+        navigation.Width=Math.Max(1,Math.Min(Px(528,dpi),layoutWidth-left-right));
+        navBand.Invalidate();
+
       }finally{dashboard.ResumeLayout(true);arranging=false;}
     }
     void ScrollSettings(object sender,MouseEventArgs e){
@@ -299,6 +453,7 @@ namespace KOT {
       testDpi=dpi;MinimumSize=Size.Empty;ClientSize=client;LayoutDashboard();PerformLayout();
     }
     protected override void WndProc(ref Message m){
+      if(HandleTitleMessage(ref m))return;
       const int DpiChanged=0x02E0,DisplayChange=0x007E,ExitSizeMove=0x0232;
       if(m.Msg!=DpiChanged){
         int msg=m.Msg;base.WndProc(ref m);
@@ -328,22 +483,46 @@ namespace KOT {
     internal static Label LabelFor(string text,Color color){
       return new Label{Text=text,Dock=DockStyle.Fill,ForeColor=color,TextAlign=ContentAlignment.MiddleLeft,Margin=new Padding(3,0,3,0)};
     }
-    static Button ActionButton(string name,Color back,Color fore){
-      var b=new Button{Text=name,Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat,BackColor=back,ForeColor=fore,Cursor=Cursors.Hand,Font=new Font("Segoe UI",10,FontStyle.Bold)};
+    internal static Button ActionButton(string name,Color back,Color fore){
+      var b=new KotButton{Text=name,Dock=DockStyle.Fill,FlatStyle=FlatStyle.Flat,BackColor=back,ForeColor=fore,Cursor=Cursors.Hand,Font=new Font("Segoe UI",10,FontStyle.Bold)};
       b.FlatAppearance.BorderSize=0;b.FlatAppearance.MouseOverBackColor=ControlPaint.Light(back,.14f);return b;
     }
-    static void SetInput(TextBox t,string label){
-      t.AccessibleName=label;t.Width=83;t.BackColor=Panel;t.ForeColor=Ink;t.BorderStyle=BorderStyle.FixedSingle;t.Margin=new Padding(0,7,8,0);
-    }
+
     void RestartKOT(){
+      if(busy||exiting)return;
       try{
-        string script=Path.Combine(app,"Restart-KOT.ps1");
-        if(!File.Exists(script))throw new IOException("Файл перезапуска не найден рядом с KOT Windows.");
-        string ps=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),@"WindowsPowerShell\v1.0\powershell.exe");
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(ps,"-NoProfile -File \""+script+"\" -ShowSettings"){
-          WorkingDirectory=app,UseShellExecute=false,CreateNoWindow=true,WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden
-        }).Dispose();
+        using(var parent=System.Diagnostics.Process.GetCurrentProcess())
+        using(var next=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+          Application.ExecutablePath,"--restart-after "+parent.Id.ToString(CultureInfo.InvariantCulture)){
+          WorkingDirectory=app,UseShellExecute=false,CreateNoWindow=true
+        })){
+          if(next==null)throw new InvalidOperationException("Не удалось запустить KOT Windows.");
+        }
+        BeginInvoke(new Action(ExitKOT));
       }catch(Exception ex){Notice(ex.Message,true);if(!Visible)tray.ShowBalloonTip(4000,"KOT Windows",ex.Message,ToolTipIcon.Warning);}
+    }
+    void UninstallKOT(){
+      if(testPreview||exiting||busy||activeCover!=null&&activeCover.IsCovering||updatePage.Installing)return;
+      if(MessageBox.Show("Восстановить рабочий стол и экран блокировки, затем удалить KOT Windows и его настройки?",
+          "Удаление KOT Windows",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+      var data=Path.GetDirectoryName(themePath);
+      timer.Stop();busy=true;
+      try{
+        var script=Uninstaller.Prepare(app,data,System.Diagnostics.Process.GetCurrentProcess().Id);
+        if(!desktop.StopAndWait(3000))throw new IOException("Не удалось остановить живые обои. Файлы не удалены.");
+        SetShellDecor(false);
+        lockScreen.StopAndWait();
+        if(!session.HasBackup&&session.Config.Mode!=Mode.Base)
+          throw new IOException("Нет сохранённого оформления рабочего стола. Сначала восстанови его вручную; файлы не удалены.");
+        LockScreenSync.RestoreOriginal(data);
+        var cfg=session.Config;
+        session.Select(Mode.Base,cfg.Fixed,cfg.HasLocation,cfg.Latitude,cfg.Longitude,clock());
+        using(Uninstaller.Launch(script)){}
+        ExitKOT();
+      }catch(Exception ex){
+        if(!exiting){timer.Start();SyncLive();RefreshCurrent();}
+        MessageBox.Show(ex.Message,"Удаление KOT Windows остановлено",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+      }finally{busy=false;}
     }
     internal void ExitKOT(){if(IsDisposed||exiting)return;exiting=true;Close();}
     internal void OpenWindow(){
@@ -366,12 +545,11 @@ namespace KOT {
     [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")]static extern bool FlashWindow(IntPtr h,bool invert);
-    static bool ReadCoordinate(string text,out double value){
-      return Double.TryParse(text.Trim().Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out value)&&!Double.IsNaN(value)&&!Double.IsInfinity(value);
-    }
-    bool ReadLocation(out double lat,out double lon){
-      lat=lon=0;
-      return ReadCoordinate(latitude.Text,out lat)&&ReadCoordinate(longitude.Text,out lon)&&Session.ValidLocation(lat,lon);
+    static string LocationKey(bool valid,double latitude,double longitude,LocationInput input){
+      if(!valid)return "";
+      var source=input==null?LocationSource.Coordinates:input.Authority??input.Source;
+      string id=source==LocationSource.City?input.CityId:source==LocationSource.TimeZone?input.TimeZoneId:"";
+      return source+"|"+id+"|"+latitude.ToString("R",CultureInfo.InvariantCulture)+"|"+longitude.ToString("R",CultureInfo.InvariantCulture);
     }
     void RefreshCurrent(){
       try{currentView=WindowsLook.ReadDesktop();}
@@ -383,9 +561,10 @@ namespace KOT {
     }
     void UpdatePreview(bool userChanged){
       for(int i=0;i<modes.Length;i++)modes[i].Mark(i==(int)selectedMode);
-      double lat,lon;bool known=ReadLocation(out lat,out lon);
+      double lat,lon;bool known=location.Read(out lat,out lon);
       bool solar=selectedMode==Mode.Dynamic;
-      latitude.Enabled=longitude.Enabled=example.Enabled=solar;
+      location.Visible=solar;
+      if(layoutSolar!=solar)LayoutDashboard();
       Phase? next=selectedMode==Mode.Static?(Phase?)fixedLook:solar&&known?
         (Phase?)Sun.At(clock(),lat,lon):null;
       for(int i=0;i<phases.Length;i++)phases[i].Mark(next.HasValue&&i==(int)next.Value,selectedMode==Mode.Static);
@@ -400,28 +579,30 @@ namespace KOT {
         }catch(IOException){draft.Present(null,"Снимок недоступен",true);modeHint.Text="Не удалось прочитать сохранённый исходный вид.";apply.Enabled=false;}
       }else if(next.HasValue){
         Phase p=next.Value;
-        string note=solar?"По солнцу в текущий момент":null;
+        string note=solar?location.PreviewNote:null;
         draft.Present(new WallpaperView{Path=Looks.ImagePath(app,p),Background=Panel,Light=ShellStyleEnabled?(bool?)Looks.Light(p):null,Note=note},Looks.Names[(int)p],true);
-        modeHint.Text=solar?"Координаты готовы. Нажми «Включить режим по солнцу».":"Выбери время суток. Предпросмотр не меняет рабочий стол.";
+        modeHint.Text=solar?"Местоположение задано. Нажми «Включить режим по солнцу».":"Выбери время суток. Предпросмотр не меняет рабочий стол.";
       }else{
-        draft.Present(null,"Нужны координаты для расчёта солнца",true);
-        modeHint.Text="Введи свои координаты или выбери «Самара».";
+        draft.Present(null,"Местоположение не задано",true);
+        modeHint.Text=location.NeedLocation;
       }
-      string key=selectedMode+"|"+fixedLook+"|"+latitude.Text+"|"+longitude.Text+"|"+motion.Checked;
-      string saved=session.Config.Mode+"|"+session.Config.Fixed+"|"+(session.Config.HasLocation?session.Config.Latitude.ToString(CultureInfo.InvariantCulture):"")+"|"+(session.Config.HasLocation?session.Config.Longitude.ToString(CultureInfo.InvariantCulture):"")+"|"+(!session.Config.ReduceMotion);
+      var config=session.Config;
+      string key=selectedMode+"|"+fixedLook+"|"+(solar?LocationKey(known,lat,lon,location.Snapshot()):"")+"|"+motion.Checked;
+      string saved=config.Mode+"|"+config.Fixed+"|"+(config.Mode==Mode.Dynamic?LocationKey(config.HasLocation,config.Latitude,config.Longitude,config.Location):"")+"|"+(!config.ReduceMotion);
       if(selectedMode==Mode.Base)apply.Text=session.HasBackup?"Вернуть исходное оформление":"Оставить как есть";
-      else apply.Text=solar?(known?"Включить режим по солнцу":"Настроить координаты"):"Применить оформление";
+      else apply.Text=solar?(known?"Включить режим по солнцу":"Задать местоположение"):"Применить оформление";
       if(userChanged || (activePreviewKey!=key && key!=saved))Notice(key==saved?CurrentStatus():"Предпросмотр • изменения ещё не применены.",false);
       activePreviewKey=key;
     }
     void SetShellDecor(bool resume){
+      if(explorerFocus!=null)explorerFocus.SetEnabled(resume&&session.Config.Mode!=Mode.Base);
 #if KOT_SHELL_STYLE
       if(testPreview)return;
       bool enabled=resume&&session.HasBackup&&session.Config.Mode!=Mode.Base;
       startSkin.SetEnabled(enabled);
       shellDecor.SetEnabled(enabled);
       taskbarSkin.SetEnabled(enabled);
-      explorerFocus.SetEnabled(enabled);
+
 #endif
     }
     void FinishTransition(BlackCurtain cover,bool success){
@@ -457,14 +638,14 @@ namespace KOT {
 
     void Apply(){
       if(activeCover!=null&&activeCover.IsCovering)return;
-      double lat,lon;bool known=ReadLocation(out lat,out lon);
+      double lat,lon;bool known=location.Read(out lat,out lon);
       if(selectedMode==Mode.Dynamic&&!known){
-        Notice("Введи широту и долготу или выбери «Самара».",true);
-        latitude.Focus();
+        Notice(location.NeedLocation,true);
+        location.FocusEntry();
         return;
       }
       var saved=session.Config;
-      if(!known&&selectedMode!=Mode.Dynamic&&saved.HasLocation){known=true;lat=saved.Latitude;lon=saved.Longitude;}
+      if(selectedMode!=Mode.Dynamic){known=saved.HasLocation;lat=saved.Latitude;lon=saved.Longitude;}
       bool changesDesktop=selectedMode!=Mode.Base||session.HasBackup||desktop.Active;
       BlackCurtain curtain=!testPreview&&changesDesktop?BlackCurtain.Begin(5900,200,2450):null;
       activeCover=curtain;
@@ -476,7 +657,7 @@ namespace KOT {
           throw new IOException("Предыдущий живой фон ещё закрывается. Повтори через секунду.");
         if(selectedMode==Mode.Base)SetShellDecor(false);
         if(curtain!=null)curtain.Report(37);
-        session.Select(selectedMode,fixedLook,known,lat,lon,clock(),motion.Checked);
+        session.Select(selectedMode,fixedLook,known,lat,lon,clock(),motion.Checked,selectedMode==Mode.Dynamic?location.Snapshot():null);
         if(!testPreview)lockScreen.Observe(session.Config.Mode,session.Applied,app);
         applyWindowsMs=timing.ElapsedMilliseconds;
         if(curtain!=null)curtain.Report(74);
@@ -553,6 +734,6 @@ namespace KOT {
       Phase phase=session.Applied??session.Current(clock());
       return (m==Mode.Dynamic?"По солнцу":"Статический режим")+"  •  "+Looks.Names[(int)phase]+(m==Mode.Dynamic?"  •  работает в трее":"")+(liveWanted?(liveAvailable?"  •  живые обои":"  •  статичный резерв"):"");
     }
-    void Notice(string text,bool error){status.Text=text;status.ForeColor=error?Color.FromArgb(255,130,176):Muted;}
+    void Notice(string text,bool error){status.Text=text;status.ForeColor=UiPalette.Map(error?Color.FromArgb(255,130,176):Muted);}
   }
 }

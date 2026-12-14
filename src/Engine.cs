@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -68,6 +68,7 @@ namespace KOT {
     public Mode Mode {get;set;}
     public Phase Fixed {get;set;}
     public bool HasLocation {get;set;}
+    public LocationInput Location {get;set;}
     public bool ReduceMotion {get;set;}
     public double Latitude {get;set;}
     public double Longitude {get;set;}
@@ -118,11 +119,11 @@ namespace KOT {
       return !double.IsNaN(lat)&&!double.IsNaN(lon)&&lat>=-90&&lat<=90&&lon>=-180&&lon<=180;
     }
     // Сначала сохраняем исходный вид; при ошибке применения откатываем изменения.
-    public void Select(Mode mode,Phase p,bool known,double lat,double lon,DateTimeOffset now,bool? animate=null) {
+    public void Select(Mode mode,Phase p,bool known,double lat,double lon,DateTimeOffset now,bool? animate=null,LocationInput location=null) {
       if(mode==Mode.Dynamic && (!known||!ValidLocation(lat,lon))) throw new ArgumentException("Укажите широту и долготу для расчёта рассвета и заката.");
       var old=Config;
       var oldPhase=Applied;
-      var next=new Preferences {Mode=mode,Fixed=p,HasLocation=known,Latitude=lat,Longitude=lon,ReduceMotion=animate.HasValue?!animate.Value:Config.ReduceMotion};
+      var next=new Preferences {Mode=mode,Fixed=p,HasLocation=known,Latitude=lat,Longitude=lon,Location=location??old.Location,ReduceMotion=animate.HasValue?!animate.Value:Config.ReduceMotion};
       if(mode==Mode.Base) {
         if(HasBackup)windows.Restore(ReadBackup());
         Save(settings,next);Config=next;Applied=null;
