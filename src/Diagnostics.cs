@@ -30,6 +30,8 @@ namespace KOT {
         if(error!=null){
           var leaf=error.GetBaseException();
           record+=" "+leaf.GetType().Name+" 0x"+unchecked((uint)leaf.HResult).ToString("X8",CultureInfo.InvariantCulture);
+          var native=leaf as System.ComponentModel.Win32Exception;
+          if(native!=null)record+=" native="+native.NativeErrorCode.ToString(CultureInfo.InvariantCulture);
           var frames=new StackTrace(leaf,false).GetFrames();
           if(frames!=null)for(int i=0;i<Math.Min(6,frames.Length);i++){
             var method=frames[i].GetMethod();

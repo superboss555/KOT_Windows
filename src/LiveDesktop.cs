@@ -78,7 +78,7 @@ namespace KOT {
             var tl=new Point(b.Left,b.Top);
             if(!ScreenToClient(host,ref tl))throw new InvalidOperationException("Не найдено окно фона Explorer.");
             if(tl.X<0||tl.Y<0||tl.X+b.Width>bounds.Right+2||tl.Y+b.Height>bounds.Bottom+2)throw new InvalidOperationException("Область монитора выходит за окно фона.");
-            var surface=new WallpaperSurface(art,b.Size,host,layer.Raised,tl,phase,drawRing,()=>{
+            var surface=new WallpaperSurface(art,b.Size,host,tl,phase,drawRing,()=>{
               Interlocked.Increment(ref paintedFrames);Interlocked.Exchange(ref scenePainted,1);
             },ex=>{
               Failure="Не удалось отрисовать кадр живых обоев.";
@@ -129,8 +129,11 @@ namespace KOT {
       // In raised desktop mode Explorer draws its background in a child of Progman.
       // Our own layered window goes between that child and the desktop icons.
       public bool Attach(IntPtr window){
-        return !Raised||(SetLayeredWindowAttributes(window,0,255,2)&&
-          SetWindowPos(window,Icons,0,0,0,0,0x13)&&Contains(window));
+        if(!Raised)return true;
+        const int exStyle=-20,layered=0x00080000;
+        SetWindowLong(window,exStyle,GetWindowLong(window,exStyle)|layered);
+        return (GetWindowLong(window,exStyle)&layered)!=0&&SetLayeredWindowAttributes(window,0,255,2)&&
+          SetWindowPos(window,Icons,0,0,0,0,0x13)&&Contains(window);
       }
       public bool Contains(IntPtr window){
         return GetParent(window)==Parent&&(!Raised||(Below(Icons,window)&&Below(window,Backdrop)));
@@ -188,6 +191,8 @@ namespace KOT {
 
     [DllImport("user32.dll")]static extern IntPtr GetShellWindow();
     [DllImport("user32.dll")]static extern IntPtr GetWindow(IntPtr window,uint command);
+    [DllImport("user32.dll",EntryPoint="GetWindowLongW")]static extern int GetWindowLong(IntPtr window,int index);
+    [DllImport("user32.dll",EntryPoint="SetWindowLongW")]static extern int SetWindowLong(IntPtr window,int index,int value);
     [DllImport("user32.dll")]static extern bool SetLayeredWindowAttributes(IntPtr window,uint color,byte alpha,uint flags);
     [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr window,IntPtr after,int x,int y,int cx,int cy,uint flags);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern IntPtr FindWindow(string cls,string name);
@@ -212,14 +217,14 @@ namespace KOT {
       readonly IntPtr desktopParent;
       readonly Point origin;
       readonly Phase phase;
-      readonly bool drawRing,layered;
+      readonly bool drawRing;
       readonly Action painted;
       readonly Action<Exception> fault;
       double time;
 
-      public WallpaperSurface(WallpaperArt source,Size size,IntPtr parent,bool layered,Point origin,Phase phase,bool drawRing,Action painted,Action<Exception> fault){
+      public WallpaperSurface(WallpaperArt source,Size size,IntPtr parent,Point origin,Phase phase,bool drawRing,Action painted,Action<Exception> fault){
         this.painted=painted;this.fault=fault;
-        desktopParent=parent;this.layered=layered;this.origin=origin;this.phase=phase;this.drawRing=drawRing;
+        desktopParent=parent;this.origin=origin;this.phase=phase;this.drawRing=drawRing;
         Bounds=new Rectangle(origin,size);
         SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint|ControlStyles.UserPaint|ControlStyles.Opaque,true);
         SetStyle(ControlStyles.Selectable,false);TabStop=false;
@@ -230,7 +235,7 @@ namespace KOT {
         get{
           var p=base.CreateParams;
           p.Parent=desktopParent;p.X=origin.X;p.Y=origin.Y;p.Style=(p.Style|0x40000000)&~unchecked((int)0x90000000);
-          p.ExStyle|=0x08000020;if(layered)p.ExStyle|=0x00080000;return p;
+          p.ExStyle|=0x08000020;return p;
         }
       }
       protected override void WndProc(ref Message e){

@@ -5,6 +5,7 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (!(Test-Path -LiteralPath $csc)) { throw '.NET Framework compiler is missing.' }
 $out = Join-Path $OutputDirectory 'KOT Windows.exe'
 $icon = Join-Path $PSScriptRoot 'assets\kot.ico'
+$manifest = Join-Path $PSScriptRoot 'src\KOT.manifest'
 $defines = @()
 $gameArt = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets\neon-v9') -PathType Container
 if ($RequireGameArt -and ($Public -or !$gameArt)) { throw 'The release requires assets/neon-v9; generic artwork is not allowed.' }
@@ -23,11 +24,11 @@ $frameworkRefs = Join-Path ${env:ProgramFiles(x86)} 'Reference Assemblies\Micros
 $runtimeContract = Get-ChildItem -Path (Join-Path $frameworkRefs '*\Facades\System.Runtime.dll') -File | Sort-Object { [version]$_.Directory.Parent.Name.TrimStart('v') } | Select-Object -First 1
 if(!$winmd -or !$runtimeContract){throw 'Windows SDK and .NET Framework developer targeting pack are required to build lock-screen support.'}
 $refs += "/r:$($winmd.FullName)","/r:$($runtimeContract.FullName)","/r:$(Join-Path (Split-Path $csc) 'System.Runtime.WindowsRuntime.dll')"
-& $csc /nologo /optimize+ /platform:x64 /target:winexe /main:KOT.Program "/win32icon:$icon" "/out:$out" @defines @refs @main
+& $csc /nologo /optimize+ /platform:x64 /target:winexe /main:KOT.Program "/win32icon:$icon" "/win32manifest:$manifest" "/out:$out" @defines @refs @main
 if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
 if ($Test) {
     $testExe = Join-Path $OutputDirectory 'KOT.Tests.exe'
-    & $csc /nologo /optimize+ /platform:x64 /target:exe /main:KOT.Tests "/win32icon:$icon" "/out:$testExe" @defines @refs @main (Join-Path $PSScriptRoot 'tests\Tests.cs') (Join-Path $PSScriptRoot 'tests\WallpaperLayoutTests.cs') (Join-Path $PSScriptRoot 'tests\SettingsLayoutTests.cs') (Join-Path $PSScriptRoot 'tests\UpdateTests.cs')
+    & $csc /nologo /optimize+ /platform:x64 /target:exe /main:KOT.Tests "/win32icon:$icon" "/win32manifest:$manifest" "/out:$testExe" @defines @refs @main (Join-Path $PSScriptRoot 'tests\Tests.cs') (Join-Path $PSScriptRoot 'tests\WallpaperLayoutTests.cs') (Join-Path $PSScriptRoot 'tests\SettingsLayoutTests.cs') (Join-Path $PSScriptRoot 'tests\UpdateTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'Test build failed.' }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
