@@ -155,7 +155,7 @@ namespace KOT {
         }
       }");
       foreach(string exe in new[]{path,newExe}){
-        string args="/nologo /r:System.Windows.Forms.dll /target:winexe "+(exe==newExe?"/define:NEW ":"")+
+        string args="/nologo /r:System.Windows.Forms.dll /target:winexe "+(exe==newExe?"/platform:x64 /define:NEW ":"/platform:x86 ")+
           "/out:\""+exe+"\" \""+source+"\"";
         using(var compiler=QuietProcess(csc,args,root)){
           compiler.WaitForExit();
@@ -175,6 +175,9 @@ namespace KOT {
       using(var gate=new ManualResetEventSlim(false))
       using(var parent=QuietProcess(path,"",root))
       using(var form=new Form{Opacity=0,ClientSize=new Size(900,650)}){
+        check(!UpdateInstall.WaitForProcessExit(parent.Id,newExe,30000),
+          "unrelated executable is not accepted as the previous KOT process");
+        check(!UpdateInstall.WaitForProcessExit(parent.Id,path,0),"running x86 process is not treated as exited");
         bool handedOff=false;
         var page=new UpdatePage(root,temp,true,_=>{},()=>true,()=>{
           File.WriteAllText(Path.Combine(root,"release.signal"),"go");handedOff=true;
@@ -205,6 +208,7 @@ namespace KOT {
           check(page.Installing,"the enabled Install button invokes the update flow");
           await WaitUi(()=>handedOff,"clicking Install did not stage and hand off the update");
           await WaitUi(()=>updater.HasExited&&File.Exists(marker),"isolated updater did not launch the new executable");
+          check(UpdateInstall.WaitForProcessExit(parent.Id,path,0),"already exited process is accepted");
           check(updater.ExitCode==0,"helper exited successfully");
           check(Updates.Digest(path)==Hash(wanted)&&File.ReadAllText(marker)=="KOT Windows v99.0.0",
             "clicking Install replaces the executable and opens a window with its new version");

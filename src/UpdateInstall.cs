@@ -1,11 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
 
 namespace KOT {
   internal static class UpdateInstall {
@@ -107,12 +110,8 @@ namespace KOT {
         if(!String.Equals(Path.GetFileName(Application.ExecutablePath),Helper,StringComparison.OrdinalIgnoreCase))
           throw new IOException("Этот режим доступен только помощнику обновления.");
         var expected=Updates.Destination(root,Updates.ApplicationName);
-        try{
-          using(var process=Process.GetProcessById(previous)){
-            if(!String.Equals(process.MainModule.FileName,expected,StringComparison.OrdinalIgnoreCase)||!process.WaitForExit(30000))
-              throw new IOException("Не удалось дождаться закрытия KOT Windows.");
-          }
-        }catch(ArgumentException){}
+        if(!WaitForProcessExit(previous,expected,30000))
+          throw new IOException("Не удалось дождаться закрытия KOT Windows.");
         departed=true;
         using(var mutex=new Mutex(false,instanceName)){
           bool locked;
@@ -149,15 +148,44 @@ namespace KOT {
       ThreadPool.QueueUserWorkItem(_=>{
         try{
           string full=StagePath(root,stage);
-          try{
-            using(var p=Process.GetProcessById(helperPid)){
-              if(!String.Equals(p.MainModule.FileName,Path.Combine(full,Helper),StringComparison.OrdinalIgnoreCase)||!p.WaitForExit(15000))return;
-            }
-          }catch(ArgumentException){}
+          if(!WaitForProcessExit(helperPid,Path.Combine(full,Helper),15000))return;
           TryClean(root,full);
         }catch(Exception){}
       });
     }
+    internal static bool WaitForProcessExit(int pid,string expected,uint milliseconds){
+      if(pid<=0)throw new ArgumentOutOfRangeException("pid");
+      // Query only the image path. Enumerating modules races with the old process shutting down.
+      const uint QueryLimitedInformation=0x1000,Synchronize=0x100000;
+      using(var process=OpenProcess(QueryLimitedInformation|Synchronize,false,pid)){
+        if(process.IsInvalid){
+          int error=Marshal.GetLastWin32Error();
+          if(error==87)return true; // The process no longer exists.
+          throw new Win32Exception(error);
+        }
+        if(ProcessExited(process,0))return true;
+        var actual=new StringBuilder(32768);
+        int length=actual.Capacity;
+        if(!QueryFullProcessImageName(process,0,actual,ref length)){
+          int error=Marshal.GetLastWin32Error();
+          if(ProcessExited(process,0))return true;
+          throw new Win32Exception(error);
+        }
+        return String.Equals(actual.ToString(),expected,StringComparison.OrdinalIgnoreCase)&&ProcessExited(process,milliseconds);
+      }
+    }
+    static bool ProcessExited(SafeWaitHandle process,uint milliseconds){
+      uint result=WaitForSingleObject(process,milliseconds);
+      if(result==0)return true;
+      if(result==258)return false;
+      throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern SafeWaitHandle OpenProcess(uint access,bool inherit,int pid);
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    static extern bool QueryFullProcessImageName(SafeWaitHandle process,int flags,StringBuilder path,ref int length);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern uint WaitForSingleObject(SafeWaitHandle process,uint milliseconds);
     internal static void TryClean(string root,string stage){
       try{DeleteStage(StagePath(root,stage));}catch(Exception ex){Diagnostics.Error("UPDATE_CLEAN",ex);}
     }
