@@ -34,7 +34,7 @@ namespace KOT {
         }
       }
       foreach(var name in new[]{"settings.json","settings.json.tmp","original.json","original.json.tmp",
-        "ui-theme.txt","update-preferences.txt",LockScreenSync.BackupFile,LockScreenSync.BackupFile+".tmp"})
+        "ui-theme.txt","update-preferences.txt",Diagnostics.FileName,LockScreenSync.BackupFile,LockScreenSync.BackupFile+".tmp"})
         Add(data,name,files,dirs);
       string frames=Path.Combine(data,"monitor-frames");
       Updates.SafeEntry(frames);

@@ -9,13 +9,25 @@ namespace KOT {
   static class Program {
     internal const string InstanceName=@"Local\KOT.Windows.Theme";
     [STAThread] static void Main(string[] args) {
+      try{Run(args);}
+      catch(Exception ex){
+        KotErrors.Show(null,"APP_START","Не удалось запустить KOT Windows",
+          "KOT не смог открыть рабочее окно или настройки.",
+          "Распакуй ZIP целиком в папку с правом записи. Если ошибка повторится, открой лог. Повреждённые настройки не удаляются.",ex);
+      }
+    }
+    static void Run(string[] args) {
       int helperPid;
       if(args.Length==2&&args[0]=="--restart-after"){
-        if(!Int32.TryParse(args[1],out helperPid)||helperPid<=0||helperPid==Process.GetCurrentProcess().Id)return;
-        try{using(var parent=Process.GetProcessById(helperPid)){
-          if(!String.Equals(parent.MainModule.FileName,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)||
-            !parent.WaitForExit(15000))return;
-        }}catch(ArgumentException){}catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){return;}
+        try{
+          if(!Int32.TryParse(args[1],out helperPid))throw new ArgumentException("Invalid restart process.");
+          WaitForPrevious(helperPid,25000);
+          Diagnostics.Info("RESTART_READY","previous process exited");
+        }catch(Exception ex){
+          KotErrors.Show(null,"RESTART_WAIT","Не удалось перезапустить KOT",
+            "Новый экземпляр не дождался закрытия предыдущего.","Закрой KOT через значок рядом с часами, затем запусти приложение ярлыком.",ex);
+          return;
+        }
         args=new string[0];
       }
       if(args.Length==2&&args[0]=="--apply-update"&&Int32.TryParse(args[1],out helperPid)&&helperPid>0){
@@ -25,7 +37,7 @@ namespace KOT {
         UpdateInstall.CleanAfterHelper(AppDomain.CurrentDomain.BaseDirectory,args[1],helperPid);
       if(args.Length==1&&args[0]=="--refresh-art"){
         try{WindowsLook.RefreshArt(AppDomain.CurrentDomain.BaseDirectory);}
-        catch(Exception){Environment.ExitCode=1;}
+        catch(Exception ex){Diagnostics.Error("ART_REFRESH",ex);Environment.ExitCode=1;}
         return;
       }
       try{if(!SetProcessDpiAwarenessContext(new IntPtr(-4)))SetProcessDpiAwarenessContext(new IntPtr(-3));}
@@ -40,8 +52,13 @@ namespace KOT {
           return;
         }
         Application.EnableVisualStyles();
+        Diagnostics.Info("APP_START","v"+ReleaseInfo.Version+" os="+WindowsLook.BuildForLog()+" tray="+tray);
         Application.SetCompatibleTextRenderingDefault(false);
-        try{
+        Application.ThreadException+=(sender,error)=>KotErrors.Show(Form.ActiveForm,"UI_UNEXPECTED",
+          "Не удалось выполнить действие","Произошла непредвиденная ошибка в интерфейсе KOT.",
+          "Повтори действие. Если ошибка возвращается, перезапусти KOT и приложи лог.",error.Exception);
+        AppDomain.CurrentDomain.UnhandledException+=(sender,error)=>Diagnostics.Error("APP_UNHANDLED",error.ExceptionObject as Exception);
+        {
           string folder=AppDomain.CurrentDomain.BaseDirectory;
           string data=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"KOT Windows");
           using(var form=new MainForm(new Session(new WindowsLook(),folder,data),folder,tray,updateData:data))
@@ -50,7 +67,19 @@ namespace KOT {
           using(new WindowSignal(stop,form,form.ExitKOT)){
             Application.Run(form);
           }
-        }catch(Exception e){MessageBox.Show(e.Message,"KOT Windows",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+        }
+      }
+    }
+    internal static void WaitForPrevious(int pid,int timeout){
+      using(var self=Process.GetCurrentProcess()){
+        if(pid<=0||pid==self.Id)throw new ArgumentException("Invalid restart process.");
+        Process previous;
+        try{previous=Process.GetProcessById(pid);}catch(ArgumentException){return;}
+        using(previous){
+          // Waiting does not modify or stop the parent; MainModule is not needed.
+          if(previous.HasExited)return;
+          if(previous.SessionId!=self.SessionId||!previous.WaitForExit(timeout))throw new IOException("Parent did not exit.");
+        }
       }
     }
     static void GrantForeground(){

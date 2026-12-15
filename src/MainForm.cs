@@ -50,6 +50,10 @@ namespace KOT {
     string tickFault,activePreviewKey,displaySignature;
     bool liveWanted,liveAvailable;
     int tickRetryAt;
+    Action lastProblem;
+    int? livePendingAt;
+    bool liveFaultShown;
+    bool lockFaultShown;
     readonly TableLayoutPanel chrome=new ThemeChrome{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Margin=new Padding(0)};
     readonly Panel pages=new Panel{Dock=DockStyle.Fill,Margin=new Padding(0)};
     readonly TableLayoutPanel navigation=Columns(3);
@@ -149,9 +153,13 @@ namespace KOT {
       root.Controls.Add(location,0,5);
 
       startup.Name="StartWithWindows";startup.Dock=DockStyle.Fill;startup.Text="Запускать вместе с Windows";startup.Checked=WindowsLook.StartsWithWindows;startup.ForeColor=Muted;
-      startup.CheckedChanged+=(s,e)=>{if(busy)return;try{WindowsLook.SetStartup(startup.Checked,Application.ExecutablePath);}catch(Exception ex){busy=true;startup.Checked=!startup.Checked;busy=false;Notice(ex.Message,true);}};
+      startup.CheckedChanged+=(s,e)=>{if(busy)return;try{WindowsLook.SetStartup(startup.Checked,Application.ExecutablePath);}catch(Exception ex){busy=true;startup.Checked=!startup.Checked;busy=false;ReportIssue("AUTOSTART","Не удалось сохранить автозапуск",ex.Message,"Проверь права на настройки текущего пользователя и повтори.",ex);}};
       command.Controls.Add(startup,0,0);
       motion.Name="LiveWallpaper";motion.Dock=DockStyle.Fill;motion.Text="Живые обои";motion.Checked=!session.Config.ReduceMotion;motion.ForeColor=Muted;
+      var motionHelp=new ToolTip();
+      const string motionHint="После применения на рабочем столе двигаются неоновые кольца и световые эффекты. Перезапуск и выход: правый клик по значку KOT рядом с часами.";
+      motion.AccessibleDescription=motionHint;motionHelp.SetToolTip(motion,motionHint);
+      Disposed+=(s,e)=>motionHelp.Dispose();
       motion.CheckedChanged+=(s,e)=>UpdatePreview(true);command.Controls.Add(motion,1,0);
       apply=ActionButton("Применить",Acid,Bg);apply.Name="ApplyLook";apply.Click+=(s,e)=>Apply();command.Controls.Add(apply,2,0);root.Controls.Add(command,0,6);
       status=LabelFor("",Muted);status.Name="LookStatus";status.AutoEllipsis=true;root.Controls.Add(status,0,7);
@@ -163,6 +171,9 @@ namespace KOT {
       menu.Items.Add("Вернуть исходный вид",null,(s,e)=>{selectedMode=Mode.Base;Apply();});
       menu.Items.Add(new ToolStripSeparator());
       menu.Items.Add("Перезапустить KOT",null,(s,e)=>RestartKOT());
+      var lastError=menu.Items.Add("Последняя ошибка",null,(s,e)=>{if(lastProblem!=null)lastProblem();});
+      menu.Items.Add("Открыть журнал KOT",null,(s,e)=>KotErrors.Open(Diagnostics.LogPath,"LOG_OPEN"));
+      menu.Opening+=(s,e)=>lastError.Enabled=lastProblem!=null;
       menu.Items.Add("Выйти из KOT",null,(s,e)=>ExitKOT());
       menu.Items.Add("Удалить KOT Windows…",null,(s,e)=>UninstallKOT());
       tray=new NotifyIcon{Text="KOT Windows",Icon=shellIcon,ContextMenuStrip=menu,Visible=!testPreview};tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)OpenWindow();};
@@ -175,16 +186,16 @@ namespace KOT {
       themesTab.Click+=(s,e)=>ShowPage(1);
       appearanceTab.Click+=(s,e)=>ShowUpdates(false);
       updatesTab.Click+=(s,e)=>ShowUpdates(true);
-      tray.BalloonTipClicked+=(s,e)=>{if(updatesTab.Text.EndsWith("•",StringComparison.Ordinal)){OpenWindow();ShowUpdates(true);}};
+      tray.BalloonTipClicked+=(s,e)=>{if(lastProblem!=null&&status.ForeColor==UiPalette.Map(Color.FromArgb(255,130,176)))lastProblem();else if(updatesTab.Text.EndsWith("•",StringComparison.Ordinal)){OpenWindow();ShowUpdates(true);}};
       ShowUpdates(false);
       location.Changed+=()=>UpdatePreview(true);
       RefreshCurrent();
       Notice(CurrentStatus(),false);
       if(!testPreview){
-        timer.Interval=5000;timer.Tick+=(s,e)=>{RefreshMonitorWallpapers();Tick();lockScreen.Poll();SyncLive();if(Visible&&WindowState!=FormWindowState.Minimized)RefreshCurrent();};timer.Start();
+        timer.Interval=5000;timer.Tick+=(s,e)=>{RefreshMonitorWallpapers();Tick();lockScreen.Poll();CheckLockScreen();SyncLive();CheckLive();Diagnostics.Maintain();if(Visible&&WindowState!=FormWindowState.Minimized)RefreshCurrent();};timer.Start();
         previewTimer.Interval=30;previewTimer.Tick+=(s,e)=>{
-          if(Visible&&WindowState!=FormWindowState.Minimized){
-            current.Frame();draft.Frame();AnimateTitle();
+          if(!movingWindow&&Visible&&WindowState!=FormWindowState.Minimized){
+            if(pageIndex==0){current.Frame();draft.Frame();}AnimateTitle();
             if(pageIndex==0&&Form.ActiveForm==this&&SystemInformation.IsMenuAnimationEnabled)
               foreach(var mode in modes)mode.AnimateHover();
           }
@@ -236,8 +247,8 @@ namespace KOT {
     void SetUiPalette(UiPalette palette,bool save){
       if(save&&themePath!=null){
         try{Directory.CreateDirectory(Path.GetDirectoryName(themePath));File.WriteAllText(themePath,palette.Key);}
-        catch(IOException ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
-        catch(UnauthorizedAccessException ex){MessageBox.Show(this,ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);return;}
+        catch(IOException ex){ReportIssue("THEME_SAVE","Не удалось сохранить тему",ex.Message,"Проверь доступ к папке настроек KOT.",ex);return;}
+        catch(UnauthorizedAccessException ex){ReportIssue("THEME_SAVE","Не удалось сохранить тему",ex.Message,"Проверь доступ к папке настроек KOT.",ex);return;}
       }
       UiPalette.Current=palette;
       SuspendLayout();
@@ -452,7 +463,10 @@ namespace KOT {
       if(!testPreview)throw new InvalidOperationException();
       testDpi=dpi;MinimumSize=Size.Empty;ClientSize=client;LayoutDashboard();PerformLayout();
     }
+    bool movingWindow;
     protected override void WndProc(ref Message m){
+      if(m.Msg==0x0231)movingWindow=true; // WM_ENTERSIZEMOVE
+      if(m.Msg==0x0232)movingWindow=false;
       if(HandleTitleMessage(ref m))return;
       const int DpiChanged=0x02E0,DisplayChange=0x007E,ExitSizeMove=0x0232;
       if(m.Msg!=DpiChanged){
@@ -498,8 +512,8 @@ namespace KOT {
         })){
           if(next==null)throw new InvalidOperationException("Не удалось запустить KOT Windows.");
         }
-        BeginInvoke(new Action(ExitKOT));
-      }catch(Exception ex){Notice(ex.Message,true);if(!Visible)tray.ShowBalloonTip(4000,"KOT Windows",ex.Message,ToolTipIcon.Warning);}
+        Diagnostics.Info("RESTART","handoff started");ExitKOT();
+      }catch(Exception ex){ReportIssue("RESTART_START","Не удалось перезапустить KOT",ex.Message,"Закрой KOT через трей и снова открой его ярлыком.",ex);}
     }
     void UninstallKOT(){
       if(testPreview||exiting||busy||activeCover!=null&&activeCover.IsCovering||updatePage.Installing)return;
@@ -521,7 +535,7 @@ namespace KOT {
         ExitKOT();
       }catch(Exception ex){
         if(!exiting){timer.Start();SyncLive();RefreshCurrent();}
-        MessageBox.Show(ex.Message,"Удаление KOT Windows остановлено",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        ReportIssue("UNINSTALL","Удаление KOT остановлено",ex.Message,"Устрани указанную причину и повтори удаление.",ex,true);
       }finally{busy=false;}
     }
     internal void ExitKOT(){if(IsDisposed||exiting)return;exiting=true;Close();}
@@ -553,7 +567,7 @@ namespace KOT {
     }
     void RefreshCurrent(){
       try{currentView=WindowsLook.ReadDesktop();}
-      catch(Exception){currentView=new WallpaperView{Background=Panel,Note="Windows не вернула данные об обоях."};}
+      catch(Exception ex){Diagnostics.Error("DESKTOP_READ",ex);currentView=new WallpaperView{Background=Panel,Note="Windows не вернула данные об обоях."};}
       if(desktop.Active&&desktop.RendersRing)currentView.Path=desktop.ActivePath;
       current.Present(currentView,"Основной монитор",false);
       current.Animate(desktop.Active?session.Applied??session.Current(clock()):(Phase?)null,desktop.RendersRing);
@@ -576,7 +590,7 @@ namespace KOT {
           var original=session.OriginalPreview();
           draft.Present(original??currentView,original==null?"Без изменений":"Исходный вид",true);
           modeHint.Text=original==null?"Оформление Windows останется прежним.":"KOT вернёт обои и цвета, сохранённые до первого применения.";
-        }catch(IOException){draft.Present(null,"Снимок недоступен",true);modeHint.Text="Не удалось прочитать сохранённый исходный вид.";apply.Enabled=false;}
+        }catch(Exception ex){Diagnostics.Error("BACKUP_READ",ex);draft.Present(null,"Снимок недоступен",true);modeHint.Text="Не удалось прочитать сохранённый исходный вид.";apply.Enabled=false;}
       }else if(next.HasValue){
         Phase p=next.Value;
         string note=solar?location.PreviewNote:null;
@@ -640,18 +654,27 @@ namespace KOT {
       if(activeCover!=null&&activeCover.IsCovering)return;
       double lat,lon;bool known=location.Read(out lat,out lon);
       if(selectedMode==Mode.Dynamic&&!known){
-        Notice(location.NeedLocation,true);
+        ReportIssue("LOCATION_INPUT","Проверь местоположение",location.NeedLocation,
+          "Укажи широту и долготу или выбери город либо часовой пояс.",null);
         location.FocusEntry();
         return;
       }
       var saved=session.Config;
       if(selectedMode!=Mode.Dynamic){known=saved.HasLocation;lat=saved.Latitude;lon=saved.Longitude;}
       bool changesDesktop=selectedMode!=Mode.Base||session.HasBackup||desktop.Active;
-      BlackCurtain curtain=!testPreview&&changesDesktop?BlackCurtain.Begin(5900,200,2450):null;
-      activeCover=curtain;
+      BlackCurtain curtain=null;
+      bool restoreSpotlight=false;
+      Exception failure=null;
       var timing=System.Diagnostics.Stopwatch.StartNew();applyWindowsMs=applyPreviewMs=0;
       bool success=false;
       try{
+        if(!testPreview&&selectedMode!=Mode.Base&&WindowsLook.IsSpotlight&&
+          !KotErrors.Confirm(Visible?this:null,"Windows Spotlight",
+            "KOT переключит фон Windows на «Фото», чтобы применить оформление.",
+            "После возврата в базовый режим включить Windows Spotlight можно в параметрах фона."))return;
+        restoreSpotlight=!testPreview&&selectedMode==Mode.Base&&session.OriginalWasSpotlight();
+        curtain=!testPreview&&changesDesktop?BlackCurtain.Begin(5900,200,2450):null;
+        activeCover=curtain;
         if(curtain!=null&&!curtain.IsCovering)throw new IOException("Не получилось подготовить чёрный переход. Оформление не изменилось.");
         if(changesDesktop&&!desktop.StopAndWait(1100))
           throw new IOException("Предыдущий живой фон ещё закрывается. Повтори через секунду.");
@@ -667,10 +690,17 @@ namespace KOT {
         if(curtain!=null){desktop.WaitForLatest(850);liveAvailable=desktop.Active;curtain.Report(93);}
         RefreshCurrent();Notice(CurrentStatus(),false);
         applyPreviewMs=timing.ElapsedMilliseconds;success=true;
+        if(!testPreview)Diagnostics.Info("LOOK_APPLIED",selectedMode+" "+(session.Applied.HasValue?session.Applied.Value.ToString():"original"));
       }catch(Exception ex){
-        SyncLive();RefreshCurrent();Notice(ex.Message,true);
-        if(!Visible||WindowState==FormWindowState.Minimized)tray.ShowBalloonTip(4000,"KOT Windows",ex.Message,ToolTipIcon.Warning);
+        failure=ex;
+        if(!testPreview)Diagnostics.Error("LOOK_APPLY",ex);
+        SyncLive();RefreshCurrent();
       }finally{FinishTransition(curtain,success);}
+      if(failure!=null)ReportIssue("LOOK_APPLY","Не удалось применить оформление",failure.Message,
+        "Повтори действие. Если Windows не включила режим «Фото», выбери его в параметрах фона.",failure,true);
+      else if(success&&restoreSpotlight&&!WindowsLook.IsSpotlight)
+        ReportIssue("SPOTLIGHT_RESTORE","Восстановление Windows Spotlight","Исходное фото восстановлено.",
+          "Чтобы вернуть Windows Spotlight, открой параметры фона и выбери «Windows Spotlight».",null,true);
     }
     void Tick(){
       if(session.Config.Mode!=Mode.Dynamic||activeCover!=null&&activeCover.IsCovering)return;
@@ -681,6 +711,7 @@ namespace KOT {
       BlackCurtain cover=null;
       bool success=false;
       try{
+        if(changing&&!testPreview&&WindowsLook.IsSpotlight)throw new IOException("В Windows включён Spotlight. Примени режим KOT вручную, чтобы подтвердить переключение на «Фото».");
         if(changing&&!testPreview&&DesktopForeground()){
           cover=BlackCurtain.Begin(5900,200,850);activeCover=cover;
           if(!cover.IsCovering)throw new IOException("Не получилось подготовить чёрный переход.");
@@ -698,8 +729,7 @@ namespace KOT {
         tickFault=ex.Message;tickRetryAt=unchecked(Environment.TickCount+30000);
         if(changed){
           string message=ex.Message+" Повтор через 30 секунд.";
-          Notice(message,true);
-          if(!Visible||WindowState==FormWindowState.Minimized)tray.ShowBalloonTip(4000,"KOT Windows",message,ToolTipIcon.Warning);
+          ReportIssue("SOLAR_TICK","Не удалось сменить сцену по солнцу",message,"Если ошибка повторится, примени режим заново.",ex,true,true);
         }
       }finally{
         if(changing||cover!=null)FinishTransition(cover,success);
@@ -711,13 +741,14 @@ namespace KOT {
       if(current==displaySignature)return;
       if(session.Config.Mode!=Mode.Base&&session.HasBackup){
         try{WindowsLook.RefreshArt(app);}
-        catch(Exception){return;} // The display may still be reconnecting.
+        catch(Exception ex){Diagnostics.Error("DISPLAY_REFRESH",ex);return;} // The display may still be reconnecting.
       }
       displaySignature=current;
     }
     void SyncLive(){
       liveWanted=session.HasBackup&&session.Config.Mode!=Mode.Base&&!session.Config.ReduceMotion;
-      if(!liveWanted){desktop.Stop();liveAvailable=false;return;}
+      if(!liveWanted){desktop.Stop();liveAvailable=false;livePendingAt=null;liveFaultShown=false;return;}
+      if(!livePendingAt.HasValue)livePendingAt=Environment.TickCount;
       Phase phase=session.Applied??session.Current(clock());
       bool prior=liveAvailable;
       string oldStatus=CurrentStatus();
@@ -727,6 +758,39 @@ namespace KOT {
         ?desktop.Start(Looks.ImagePath(app,phase),phase)
         :desktop.StartConfigured(app,phase);
       if(prior!=liveAvailable&&status.Text==oldStatus)Notice(CurrentStatus(),false);
+    }
+    void CheckLive(){
+      if(!liveWanted||!livePendingAt.HasValue)return;
+      if(desktop.Active){
+        if(liveFaultShown)Diagnostics.Info("LIVE_RECOVERED","renderer active");
+        liveFaultShown=false;livePendingAt=Environment.TickCount;return;
+      }
+      if(liveFaultShown||unchecked(Environment.TickCount-livePendingAt.Value)<8000)return;
+      string reason=desktop.Failure;
+      if(reason==null&&unchecked(Environment.TickCount-livePendingAt.Value)<15000)return;
+      liveFaultShown=true;
+      ReportIssue("LIVE_FALLBACK","Живые обои не запустились",
+        (reason??"KOT не получил подтверждение запуска анимации.")+" Рабочий стол показывает статичную сцену.",
+        "Попробуй перезапустить KOT через значок рядом с часами. Если ошибка повторится, приложи лог.",null,false,true);
+    }
+    void CheckLockScreen(){
+      if(lockScreen.Failure==null){lockFaultShown=false;return;}
+      if(lockFaultShown)return;
+      lockFaultShown=true;
+      ReportIssue("LOCK_SCREEN","Экран блокировки не обновился",
+        "Windows не приняла новое изображение. Обои рабочего стола от этого не меняются.",
+        "Проверь, что Windows разрешает менять изображение экрана блокировки. KOT повторит попытку автоматически.",
+        lockScreen.Failure,false,true);
+    }
+    void ReportIssue(string code,string title,string message,string solution,Exception ex,bool settings=false,bool background=false){
+      Notice(message,true);
+      if(testPreview)return;
+      Diagnostics.Error(code,ex);
+      lastProblem=()=>KotErrors.Show(Visible&&WindowState!=FormWindowState.Minimized?this:null,code,title,message,solution,ex,settings);
+      if(background){
+        if(Visible&&WindowState!=FormWindowState.Minimized&&Form.ActiveForm==this)lastProblem();
+        else tray.ShowBalloonTip(5000,title,message,ToolTipIcon.Warning);
+      }else lastProblem();
     }
     string CurrentStatus(){
       Mode m=session.Config.Mode;

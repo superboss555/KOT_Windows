@@ -93,6 +93,10 @@ namespace KOT {
     public int Position {get;set;}
     public uint Color {get;set;}
     public bool Enabled {get;set;}
+    public bool Spotlight {get;set;}
+    public List<string> Slideshow {get;set;}
+    public uint SlideshowOptions {get;set;}
+    public uint SlideshowInterval {get;set;}
     public List<MonitorState> Monitors {get;set;}
     public List<SavedValue> Registry {get;set;}
   }
@@ -108,6 +112,7 @@ namespace KOT {
     public Preferences Config {get;private set;}
     public Phase? Applied {get;private set;}
     public bool HasBackup {get{return File.Exists(backup);}}
+    public bool OriginalWasSpotlight(){return HasBackup&&ReadBackup().Spotlight;}
     public Session(IWindowsLook windows,string app,string data) {
       this.windows=windows;this.app=app;Directory.CreateDirectory(data);
       settings=Path.Combine(data,"settings.json");backup=Path.Combine(data,"original.json");

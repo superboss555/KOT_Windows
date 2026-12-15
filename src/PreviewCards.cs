@@ -59,7 +59,7 @@ namespace KOT {
       this.phase=phase;Text=Looks.Names[(int)phase];
       Dock=DockStyle.Fill;Margin=new Padding(3,3,3,6);
       SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint,true);
-      try{using(var source=Image.FromFile(path))thumb=new Bitmap(source,350,197);}catch(Exception){}
+      try{using(var source=Image.FromFile(path))thumb=new Bitmap(source,350,197);}catch(Exception ex){Diagnostics.Error("PREVIEW_THUMB",ex);}
     }
     public void Mark(bool selected,bool clickable){
       if(selected!=picked||clickable!=usable){
@@ -176,7 +176,7 @@ namespace KOT {
         if(art!=null){art.Dispose();art=null;}
         imageKey=stamp;
         if(!String.IsNullOrEmpty(WallpaperPath)){
-          try{art=WallpaperArt.Open(WallpaperPath);}catch(Exception){imageKey=null;}
+          try{art=WallpaperArt.Open(WallpaperPath);}catch(Exception ex){Diagnostics.Error("PREVIEW_ART",ex);imageKey=null;}
         }
         picture.Invalidate();
       }

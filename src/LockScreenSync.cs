@@ -16,6 +16,7 @@ namespace KOT {
     int retryAt;
     CancellationTokenSource operation;
     Task pending;
+    internal Exception Failure {get;private set;}
 
     internal static string ImagePath(string app,Phase phase){
       return Path.Combine(app,"assets",Looks.ArtPack,"lockscreen-ring",Looks.Files[(int)phase]);
@@ -33,7 +34,7 @@ namespace KOT {
       string next=mode!=Mode.Base&&applied.HasValue?ImagePath(app,applied.Value):null;
       int now=Environment.TickCount;
       if(!Same(next,desired)){
-        desired=next;confirmed=null;retryAt=now;
+        desired=next;confirmed=null;retryAt=now;Failure=null;
         if(operation!=null)operation.Cancel();
       }
       Poll();
@@ -42,8 +43,8 @@ namespace KOT {
       int now=Environment.TickCount;
       if(pending!=null){
         if(!pending.IsCompleted)return;
-        if(pending.Status==TaskStatus.RanToCompletion&&Same(attempted,desired))confirmed=attempted;
-        else if(pending.IsFaulted)Trace.TraceWarning("KOT lock screen: "+pending.Exception.GetBaseException().Message);
+        if(pending.Status==TaskStatus.RanToCompletion&&Same(attempted,desired)){confirmed=attempted;Failure=null;}
+        else if(pending.IsFaulted&&Same(attempted,desired)){Failure=pending.Exception.GetBaseException();Diagnostics.Error("LOCK_SCREEN_SYNC",Failure);}
         pending=null;operation.Dispose();operation=null;
       }
       if(desired==null||Same(desired,confirmed)||unchecked(now-retryAt)<0)return;

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Windows.Forms;
@@ -71,7 +72,60 @@ namespace KOT {
       }finally{Directory.Delete(fixture,true);}
     }
 
+    static void CheckRestartWait(){
+      using(var self=System.Diagnostics.Process.GetCurrentProcess()){
+        Reject(()=>Program.WaitForPrevious(self.Id,1),"restart rejects self wait");
+        using(var child=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+          self.MainModule.FileName,"--restart-wait-fixture"){
+          UseShellExecute=false,CreateNoWindow=true
+        })){
+          Check(child!=null,"restart fixture started");
+          Reject(()=>Program.WaitForPrevious(child.Id,20),"restart timeout is surfaced");
+          Program.WaitForPrevious(child.Id,5000);
+          Check(child.HasExited&&child.ExitCode==0,"restart waits for cooperative shutdown");
+          Program.WaitForPrevious(child.Id,20);
+        }
+      }
+    }
+    static void CheckDiagnostics(){
+      string file=Path.Combine(Path.GetTempPath(),"KOT-log-"+Guid.NewGuid().ToString("N")+".log");
+      var now=new DateTime(2026,12,15,0,0,0,DateTimeKind.Utc);
+      try{
+        File.WriteAllText(file,"2026-12-01T01:00:00Z EXPIRED old\n2026-12-13T01:00:00Z RECENT keep\nmalformed\n");
+        Diagnostics.Append(file,now,"2026-12-15T00:00:00Z TODAY ok",true);
+        var clean=File.ReadAllText(file);
+        Check(clean.Contains("RECENT")&&clean.Contains("TODAY")&&!clean.Contains("EXPIRED")&&!clean.Contains("malformed"),"log retains seven days");
+        for(int i=0;i<290;i++)Diagnostics.Append(file,now,"2026-12-15T00:00:00Z "+i+" "+new string('x',1100),false);
+        var lines=File.ReadAllLines(file);
+        Check(new FileInfo(file).Length<=Diagnostics.Limit&&lines[lines.Length-1].Contains(" 289 "), "log byte cap retains newest entry");
+        Check(lines[0].StartsWith("2026-12-15T00:00:00Z ",StringComparison.Ordinal),"log keeps full records");
+      }finally{File.Delete(file);}
+    }
     [STAThread] static int Main(string[] args) {
+      if(args.Length==1&&args[0]=="--error-window"){
+        var old=UiPalette.Current;
+        try{
+          foreach(var palette in UiPalette.All){
+            UiPalette.Current=palette;
+            bool checkedDialog=false;
+            KotErrors.ShowCore(null,"LOOK_APPLY","Не удалось применить оформление",
+              "Windows не переключила фон в режим «Фото». Рабочий стол показывает предыдущую сцену.",
+              "Открой параметры фона Windows, выбери «Фото» и повтори применение оформления.",true,false,dialog=>{
+                dialog.ShowInTaskbar=false;dialog.Opacity=0;
+                dialog.Shown+=(sender,eventArgs)=>dialog.BeginInvoke(new Action(()=>{
+                  var controls=dialog.Controls[0];
+                  checkedDialog=dialog.ClientSize.Width>=420&&dialog.ClientSize.Height>=155&&
+                    controls.Controls.Cast<Control>().Any(c=>c.Text=="Код: LOOK_APPLY")&&
+                    controls.Controls.Cast<Control>().OfType<FlowLayoutPanel>().Any(c=>c.Controls.Cast<Control>().Any(b=>b.Text=="Параметры фона"));
+                  dialog.Close();
+                }));
+              });
+            Check(checkedDialog,"error dialog layout for "+palette.Key);
+          }
+        }finally{UiPalette.Current=old;}
+        Console.WriteLine("Error dialog checks: "+checks);return 0;
+      }
+      if(args.Length==1&&args[0]=="--restart-wait-fixture"){System.Threading.Thread.Sleep(850);return 0;}
       if(args.Length==1&&args[0]=="--uninstall-test"){
         CheckUninstall();Console.WriteLine("Uninstall: {0} checks passed.",checks);return 0;
       }
@@ -894,6 +948,8 @@ namespace KOT {
           Path.GetFileName(temp).StartsWith("KOT-test-",StringComparison.Ordinal))
           UpdateTests.CleanFixture(temp);
       }
+      CheckDiagnostics();
+      CheckRestartWait();
       WallpaperLayoutTests.Run(Check);
       Console.WriteLine("Passed: "+checks);
       return 0;

@@ -19,7 +19,11 @@ namespace KOT {
     Job desired,active,lastService;
     bool queued,disposed;
     long nextOrder,doneOrder;
-    public bool Active {get{lock(gate)return active!=null;}}
+    int retryAt;
+    public bool Active {get{lock(gate)return Ready();}}
+    bool Ready(){return active!=null&&desktop!=null&&(!active.Show||desktop.RenderedFrame);}
+    public string Failure {get{lock(gate)return failure;}}
+    string failure;
     public long PaintedFrames {get{lock(gate)return desktop==null?0:desktop.PaintedFrames;}}
     public string ActivePath {get{lock(gate)return active==null?null:active.File;}}
     public bool RendersRing {get{lock(gate)return active!=null&&active.Ring;}}
@@ -38,14 +42,14 @@ namespace KOT {
         if(disposed)return false;
         bool ready=Same(active,request);
         request.Order=++nextOrder;desired=request;
-        if(!ready)active=null;
+        if(!ready){if(!Same(lastService,request))failure=null;active=null;}
         if(thread==null){
           thread=new Thread(Run){Name="KOT Wallpaper",IsBackground=true};
           thread.SetApartmentState(ApartmentState.STA);
           thread.Start();
         }
         Schedule();
-        return ready;
+        return ready&&Ready();
       }
     }
     static void Resolve(Job job){
@@ -71,7 +75,7 @@ namespace KOT {
     static bool PathMatches(string a,string b){return String.Equals(a,b,StringComparison.OrdinalIgnoreCase);}
     public void Stop(){lock(gate)RequestStop();}
     long RequestStop(){
-      active=null;
+      active=null;failure=null;
       if(disposed||thread==null)return 0;
       long order=++nextOrder;
       desired=new Job{Order=order};
@@ -114,7 +118,7 @@ namespace KOT {
             Application.Run(loop);
           }
         }
-      }catch(Exception){}finally{
+      }catch(Exception ex){Diagnostics.Error("LIVE_THREAD",ex);lock(gate)failure="Не удалось запустить поток анимации.";}finally{
         LiveDesktop.LeaveDisplayDpiContext(dpi);
         lock(gate){dispatcher=null;desktop=null;thread=null;active=null;lastService=null;queued=false;Monitor.PulseAll(gate);}
       }
@@ -124,26 +128,34 @@ namespace KOT {
       lock(gate){job=desired;desired=null;queued=false;}
       if(job==null)return;
       lastService=job.Exit||job.Folder==null&&job.File==null?null:job;
+      retryAt=unchecked(Environment.TickCount+3000);
       if(job.Exit){desktop.Stop();Application.ExitThread();return;}
       bool ok=false;
+      string problem=null;
       try{
         if(job.Folder!=null){job.File=null;Resolve(job);}
-        if(job.File==null)desktop.Stop();
-        else ok=desktop.Start(job.File,job.Phase,job.Show,job.Ring);
-      }catch(Exception){desktop.Stop();}
+        if(job.File==null){desktop.Stop();if(job.Folder!=null)problem="Windows не вернула ожидаемую сцену для живых обоев.";}
+        else{
+          ok=desktop.Start(job.File,job.Phase,job.Show,job.Ring);
+          if(!ok)problem=desktop.Failure??"Не удалось показать живой слой рабочего стола.";
+        }
+      }catch(Exception ex){desktop.Stop();Diagnostics.Error("LIVE_WORKER",ex);problem="Не удалось запустить анимацию.";}
+      if(problem!=null)Diagnostics.Warning("LIVE_START","static fallback");
       lock(gate){
         if(!disposed&&(desired==null||Same(desired,job)))
-          active=ok?job:null;
+          {active=ok?job:null;failure=problem;}
         doneOrder=Math.Max(doneOrder,job.Order);Monitor.PulseAll(gate);
         Schedule();
       }
     }
     void Recover(){
       Job job=lastService;
-      if(job==null||job.File==null||desktop.Active)return;
+      if(job==null||unchecked(Environment.TickCount-retryAt)<0||
+         (desktop.Active&&(!job.Show||desktop.RenderedFrame)))return;
       lock(gate){
         if(disposed||desired!=null||queued)return;
         active=null;
+        if(desktop.Failure!=null)failure=desktop.Failure;
         desired=new Job{File=job.Folder==null?job.File:null,Folder=job.Folder,Phase=job.Phase,
           Ring=job.Ring,Show=job.Show,Order=++nextOrder};
         Schedule();

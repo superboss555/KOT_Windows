@@ -126,16 +126,17 @@ namespace KOT {
             completed=true;
           }finally{mutex.ReleaseMutex();}
         }
-      }catch(Exception ex){error=ex.Message;}
+      }catch(Exception ex){Diagnostics.Error("UPDATE_SWAP",ex);error=ex.Message;}
       if(departed){
         try{
           string exe=Updates.Destination(root,Updates.ApplicationName);
           string args=completed?"--update-finished \""+stage+"\" "+Process.GetCurrentProcess().Id:"";
           using(Process.Start(new ProcessStartInfo(exe,args){WorkingDirectory=root,UseShellExecute=false})){}
-        }catch(Exception ex){error=(error==null?"":error+"\n")+ex.Message;}
+        }catch(Exception ex){Diagnostics.Error("UPDATE_RESTART",ex);error=(error==null?"":error+"\n")+ex.Message;}
       }
       if(error!=null){
-        if(instanceName==Program.InstanceName)MessageBox.Show(error,"Обновление KOT Windows",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        if(instanceName==Program.InstanceName)KotErrors.Show(null,"UPDATE_HELPER","Обновление KOT Windows остановлено",error,
+          "Запусти KOT с ярлыка. Если ошибка повторится, проверь права записи и приложи лог.");
         else Console.Error.WriteLine(error);
       }
       return error==null?0:1;
@@ -154,7 +155,7 @@ namespace KOT {
       });
     }
     internal static void TryClean(string root,string stage){
-      try{DeleteStage(StagePath(root,stage));}catch(Exception){}
+      try{DeleteStage(StagePath(root,stage));}catch(Exception ex){Diagnostics.Error("UPDATE_CLEAN",ex);}
     }
     static void DeleteStage(string dir){
       if(!Directory.Exists(dir))return;

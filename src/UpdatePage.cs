@@ -58,17 +58,17 @@ namespace KOT {
       notes.Click+=(s,e)=>{
         if(offer==null)return;
         try{using(Process.Start(new ProcessStartInfo(offer.Notes){UseShellExecute=true})){}}
-        catch(Exception){SetStatus("Не удалось открыть страницу GitHub.",true);}
+        catch(Exception ex){ReportFailure("UPDATE_NOTES","Не удалось открыть страницу GitHub.","Проверь браузер по умолчанию или открой страницу релиза вручную.",ex,true);}
       };
       if(!preview){
-        try{automatic.Checked=File.Exists(prefs)&&File.ReadAllText(prefs).Trim()=="true";}catch(IOException){}catch(UnauthorizedAccessException){}
+        try{automatic.Checked=File.Exists(prefs)&&File.ReadAllText(prefs).Trim()=="true";}catch(IOException ex){Diagnostics.Error("UPDATE_PREF_READ",ex);}catch(UnauthorizedAccessException ex){Diagnostics.Error("UPDATE_PREF_READ",ex);}
         saveAuto=true;
         automatic.CheckedChanged+=(s,e)=>{
           if(!saveAuto)return;
           try{
             Directory.CreateDirectory(data);File.WriteAllText(prefs,automatic.Checked?"true":"false");
             if(automatic.Checked)nextCheck=DateTime.UtcNow;
-          }catch(Exception){saveAuto=false;automatic.Checked=!automatic.Checked;saveAuto=true;SetStatus("Не удалось сохранить настройку.",true);}
+          }catch(Exception ex){saveAuto=false;automatic.Checked=!automatic.Checked;saveAuto=true;ReportFailure("UPDATE_PREF_SAVE","Не удалось сохранить настройку автообновления.","Проверь доступ к папке настроек KOT.",ex,true);}
         };
         timer.Interval=15000;
         timer.Tick+=async (s,e)=>{if(automatic.Checked&&DateTime.UtcNow>=nextCheck)await CheckNow(false);};
@@ -157,6 +157,10 @@ namespace KOT {
       if(n<1048576)return (n/1024.0).ToString("0.#")+" КБ";
       return (n/1048576.0).ToString("0.##")+" МБ";
     }
+    void ReportFailure(string code,string message,string help,Exception ex,bool interactive){
+      Diagnostics.Error(code,ex);SetStatus(message,true);
+      if(interactive&&IsHandleCreated&&FindForm()!=null&&FindForm().Visible)KotErrors.Show(FindForm(),code,"Не удалось выполнить обновление",message,help,ex);
+    }
     internal async Task CheckNow(bool manual){
       if(checking||staging||closed)return;
       checking=true;offer=null;
@@ -171,6 +175,7 @@ namespace KOT {
         if(closed)return;
         nextCheck=DateTime.UtcNow.AddHours(2);
         SetState(ex is System.Net.WebException?"Не удалось связаться с GitHub. Попробуй ещё раз.":ex.Message,true);
+        ReportFailure("UPDATE_CHECK",themeStatus,"Проверь подключение к GitHub и повтори проверку.",ex,manual);
       }finally{checking=false;if(!closed)check.Enabled=!staging;}
     }
     async Task Install(){
@@ -188,7 +193,8 @@ namespace KOT {
         finish();
       }catch(Exception ex){
         if(stage!=null)UpdateInstall.TryClean(root,stage);
-        if(!closed)SetStatus(ex is System.Net.WebException?"Не удалось скачать обновление. Текущая версия не изменена.":ex.Message,true);
+        if(!closed)ReportFailure("UPDATE_INSTALL",ex is System.Net.WebException?"Не удалось скачать обновление. Текущая версия не изменена.":ex.Message,
+          "Проверь подключение, свободное место и права записи в папку KOT, затем повтори установку.",ex,true);
       }finally{staging=false;if(!closed){check.Enabled=true;install.Enabled=true;notes.Enabled=true;later.Enabled=true;}}
     }
     internal void SetTestOffer(UpdateOffer value){offer=value;SetState("",false);}
