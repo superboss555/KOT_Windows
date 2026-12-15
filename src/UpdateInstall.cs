@@ -52,7 +52,9 @@ namespace KOT {
       string helper=Path.Combine(stage,Helper);
       File.Copy(Updates.Destination(root,Updates.ApplicationName),helper);
       using(var old=Process.GetCurrentProcess())
-      using(Process.Start(new ProcessStartInfo(helper,"--apply-update "+old.Id){WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden})){}
+      using(var installer=Process.Start(new ProcessStartInfo(helper,"--apply-update "+old.Id){WorkingDirectory=root,UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden})){
+        if(installer==null)throw new IOException("Не удалось запустить установщик KOT Windows.");
+      }
     }
     // Only the app's fixed package paths can be replaced. All input is verified before the first write.
     internal static void Swap(string root,string payload,string backup,UpdateManifest m,Action<string> afterWrite=null){
@@ -131,7 +133,9 @@ namespace KOT {
         try{
           string exe=Updates.Destination(root,Updates.ApplicationName);
           string args=completed?"--update-finished \""+stage+"\" "+Process.GetCurrentProcess().Id:"";
-          using(Process.Start(new ProcessStartInfo(exe,args){WorkingDirectory=root,UseShellExecute=false})){}
+          using(var next=Process.Start(new ProcessStartInfo(exe,args){WorkingDirectory=root,UseShellExecute=false})){
+            if(next==null)throw new IOException("Не удалось открыть установленную версию KOT Windows.");
+          }
         }catch(Exception ex){Diagnostics.Error("UPDATE_RESTART",ex);error=(error==null?"":error+"\n")+ex.Message;}
       }
       if(error!=null){

@@ -9,9 +9,13 @@ using System.Windows.Forms;
 namespace KOT {
   internal sealed class UpdatePage:Panel {
     readonly string root,prefs;
+    readonly bool preview;
     readonly Action<string> announce;
     readonly Func<bool> canClose;
     readonly Action finish;
+    readonly Func<UpdateOffer> findUpdate;
+    readonly Func<UpdateOffer,Action<long>,string> stageUpdate;
+    readonly Action<string> launchUpdate;
     readonly Panel content=new UpdateSurface(),card=new UpdateSurface(),line=new Panel();
     readonly Color chipInk=Color.FromArgb(167,231,222),chipBg=Color.FromArgb(27,57,60);
     readonly Label title,version,explanation,status,last,result,transfer,badge;
@@ -23,11 +27,15 @@ namespace KOT {
     internal bool Installing{get{return staging;}}
     string announced,themeStatus="";
     bool themeError;
-    internal void ApplyUiTheme(){SetStatus(themeStatus,themeError);}
+    internal void ApplyUiTheme(){SetStatus(themeStatus,themeError);StyleCheck();}
     DateTime lastCheck=DateTime.MinValue,nextCheck=DateTime.MinValue;
     int dpi=96;
-    internal UpdatePage(string root,string data,bool preview,Action<string> announce,Func<bool> canClose,Action finish){
-      this.root=root;this.prefs=Path.Combine(data,"update-preferences.txt");
+    internal UpdatePage(string root,string data,bool preview,Action<string> announce,Func<bool> canClose,Action finish,
+        Func<UpdateOffer> findUpdate=null,Func<UpdateOffer,Action<long>,string> stageUpdate=null,Action<string> launchUpdate=null){
+      this.findUpdate=findUpdate??(()=>Updates.Check(root,ReleaseInfo.Version));
+      this.stageUpdate=stageUpdate??((item,progress)=>UpdateInstall.Stage(root,item,progress));
+      this.launchUpdate=launchUpdate??(stage=>UpdateInstall.Launch(root,stage));
+      this.root=root;this.prefs=Path.Combine(data,"update-preferences.txt");this.preview=preview;
       this.announce=announce;this.canClose=canClose;this.finish=finish;
       Name="UpdatesPage";Dock=DockStyle.Fill;BackColor=MainForm.Bg;AutoScroll=true;
       content.BackColor=MainForm.Panel;
@@ -35,19 +43,20 @@ namespace KOT {
       badge=Label("НЕ ПРОВЕРЕНО",MainForm.Muted,8,true);
       badge.Name="ReleaseBadge";badge.BackColor=MainForm.Bg;badge.TextAlign=ContentAlignment.MiddleCenter;
       line.BackColor=Color.FromArgb(66,48,93);
-      version=Label("Установлена версия "+ReleaseInfo.Version,MainForm.Ink);
+      version=Label("Установлена версия "+ReleaseInfo.Version,MainForm.Ink);version.Name="InstalledVersion";
       automatic.Name="AutoCheckUpdates";automatic.Text="Проверять обновления автоматически";automatic.ForeColor=MainForm.Ink;
       explanation=Label("Установка только после подтверждения.",MainForm.Muted);
       check=MainForm.ActionButton("Проверить обновления",MainForm.Acid,MainForm.Bg);check.Name="CheckForUpdates";
       status=Label("",MainForm.Muted);status.Name="UpdateStatus";
       last=Label("Последняя проверка: ещё не выполнялась",MainForm.Muted);
-      result=Label("",MainForm.Ink,13,true);transfer=Label("",MainForm.Muted);
+      result=Label("",MainForm.Ink,15,true);result.Name="OfferTitle";
+      transfer=Label("",MainForm.Muted);transfer.Name="OfferDetails";
       notes=MainForm.ActionButton("Что нового",MainForm.Panel,MainForm.Ink);
       later=MainForm.ActionButton("Позже",MainForm.Panel,MainForm.Ink);
       install=MainForm.ActionButton("Установить",MainForm.Acid,MainForm.Bg);install.Name="InstallUpdate";
       foreach(var b in new[]{check,notes,later,install})b.Dock=DockStyle.None;
-      card.BackColor=Color.FromArgb(35,24,55);
-      card.Controls.AddRange(new Control[]{result,transfer,notes,later,install});
+      card.Name="UpdateOffer";card.BackColor=Color.FromArgb(35,24,55);
+      card.Controls.AddRange(new Control[]{result,transfer,install,notes,later});
       content.Name="UpdatesCard";
       content.Controls.AddRange(new Control[]{title,version,badge,line,automatic,explanation,check,status,last,card});
       Controls.Add(content);
@@ -101,24 +110,34 @@ namespace KOT {
       check.SetBounds(pad,P(actionY),actionWidth,P(40));
       last.SetBounds(compact?pad:pad+actionWidth+P(16),P(compact?actionY+47:actionY),
         compact?inner:Math.Max(1,inner-actionWidth-P(16)),P(compact?34:40));
-      int stateY=actionY+(compact?81:48);
-      status.SetBounds(pad,P(stateY),inner,P(40));
       bool hasStatus=!String.IsNullOrWhiteSpace(status.Text);
-      int offerY=stateY+(hasStatus?43:8);
-      int stack=inner<P(391)?1:0;
-      int resultHeight=stack==1?222:151;
-      card.SetBounds(pad,P(offerY),inner,P(resultHeight));
-      int cardPad=P(12),rowWidth=Math.Max(1,inner-cardPad*2);
-      result.SetBounds(cardPad,P(8),rowWidth,P(34));
-      transfer.SetBounds(cardPad,P(45),rowWidth,P(50));
-      var buttons=new[]{notes,later,install};
-      int[] widths={126,96,126};
-      int left=cardPad;
+      int groupBottom=P(compact?actionY+81:actionY+40);
+      int statusY=groupBottom+P(14);
+      int statusHeight=hasStatus?Math.Max(P(30),TextRenderer.MeasureText(status.Text,status.Font,
+        new Size(inner,Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPadding).Height+P(8)):0;
+      status.Visible=hasStatus;
+      status.SetBounds(pad,statusY,inner,statusHeight);
+      int offerY=(hasStatus?status.Bottom:groupBottom)+P(16);
+      bool canInstall=offer!=null&&offer.Manifest!=null;
+      int cardPad=P(16),rowWidth=Math.Max(1,inner-2*cardPad);
+      int resultHeight=Math.Max(P(36),TextRenderer.MeasureText(result.Text,result.Font,
+        new Size(rowWidth,Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPadding).Height+P(6));
+      int transferHeight=Math.Max(P(40),TextRenderer.MeasureText(transfer.Text,transfer.Font,
+        new Size(rowWidth,Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPadding).Height+P(6));
+      result.SetBounds(cardPad,P(12),rowWidth,resultHeight);
+      transfer.SetBounds(cardPad,result.Bottom+P(4),rowWidth,transferHeight);
+      var buttons=canInstall?new[]{install,notes,later}:new[]{notes,later};
+      int[] widths=canInstall?new[]{134,122,92}:new[]{152,92};
+      bool stack=rowWidth<P(canInstall?368:254);
+      int left=cardPad,top=transfer.Bottom+P(13),buttonHeight=P(36);
       for(int i=0;i<buttons.Length;i++){
-        int w=Math.Min(rowWidth,P(widths[i]));
-        buttons[i].SetBounds(stack==1?cardPad:left,P(stack==1?99+37*i:104),w,P(33));left+=w+P(9);
+        int w=stack?rowWidth:P(widths[i]),y=stack?top+P(44)*i:top;
+        buttons[i].SetBounds(stack?cardPad:left,y,w,buttonHeight);
+        left+=w+P(10);
       }
-      int height=offer==null?P(stateY+(hasStatus?48:12)):card.Bottom+P(14);
+      int bottom=buttons[buttons.Length-1].Bottom+P(14);
+      card.SetBounds(pad,offerY,inner,bottom);
+      int height=offer==null?(hasStatus?status.Bottom:groupBottom)+P(16):card.Bottom+P(14);
       content.SetBounds(x,P(20)+AutoScrollPosition.Y,width,height);
       AutoScrollMinSize=new Size(0,height+P(38));
     }
@@ -133,7 +152,7 @@ namespace KOT {
       else if(lastCheck==DateTime.MinValue){badge.Text="НЕ ПРОВЕРЕНО";badge.BackColor=UiPalette.Map(MainForm.Bg);badge.ForeColor=UiPalette.Map(MainForm.Muted);}
       else{badge.Text="ПРОВЕРЕНО";badge.BackColor=UiPalette.Map(MainForm.Bg);badge.ForeColor=UiPalette.Map(MainForm.Muted);}
       string displayed=current?"":message;
-      bool resize=(status.Text.Length==0)!=(String.IsNullOrEmpty(displayed));
+      bool resize=status.Text!=displayed;
       status.Text=displayed;if(resize)Arrange();
     }
     void SetState(string message,bool error){
@@ -141,16 +160,24 @@ namespace KOT {
       last.Text=lastCheck==DateTime.MinValue?"Последняя проверка: ещё не выполнялась":
         "Последняя проверка: "+lastCheck.ToLocalTime().ToString("dd.MM.yyyy HH:mm",CultureInfo.InvariantCulture);
       card.Visible=offer!=null;
-      check.Enabled=!checking&&!staging;
-      notes.Enabled=later.Enabled=!staging;
-      install.Visible=offer!=null&&offer.Manifest!=null;
-      install.Enabled=!checking&&!staging;
+      bool canInstall=offer!=null&&offer.Manifest!=null;
+      install.Visible=canInstall;
+      notes.Text=canInstall?"Что нового":"Открыть релиз";
+      RefreshActions();StyleCheck();
       if(offer!=null){
         result.Text="Доступна версия "+offer.Tag.Substring(1);
         transfer.Text=offer.Manifest==null?"Для этого релиза доступна ручная установка с GitHub.":
           "Будут скачаны только изменившиеся файлы.\nОбъём загрузки: "+SizeText(offer.Bytes);
       }
       Arrange();
+    }
+    void StyleCheck(){
+      check.BackColor=UiPalette.Map(offer==null?MainForm.Acid:MainForm.Panel);
+      check.ForeColor=UiPalette.Map(offer==null?MainForm.Bg:MainForm.Ink);
+    }
+    void RefreshActions(){
+      check.Enabled=notes.Enabled=later.Enabled=!checking&&!staging;
+      install.Enabled=!checking&&!staging&&offer!=null&&offer.Manifest!=null;
     }
     static string SizeText(long n){
       if(n<1024)return n+" Б";
@@ -159,14 +186,14 @@ namespace KOT {
     }
     void ReportFailure(string code,string message,string help,Exception ex,bool interactive){
       Diagnostics.Error(code,ex);SetStatus(message,true);
-      if(interactive&&IsHandleCreated&&FindForm()!=null&&FindForm().Visible)KotErrors.Show(FindForm(),code,"Не удалось выполнить обновление",message,help,ex);
+      if(interactive&&!preview&&IsHandleCreated&&FindForm()!=null&&FindForm().Visible)KotErrors.Show(FindForm(),code,"Не удалось выполнить обновление",message,help,ex);
     }
     internal async Task CheckNow(bool manual){
       if(checking||staging||closed)return;
       checking=true;offer=null;
       SetState("Проверка GitHub…",false);
       try{
-        var found=await Task.Run(()=>Updates.Check(root,ReleaseInfo.Version));
+        var found=await Task.Run(findUpdate);
         if(closed)return;
         offer=found;lastCheck=DateTime.UtcNow;nextCheck=lastCheck.AddDays(1);
         if(!manual&&offer!=null&&announced!=offer.Tag){announced=offer.Tag;announce("Доступна версия "+offer.Tag.Substring(1)+". Открой вкладку «Обновления».");}
@@ -176,7 +203,7 @@ namespace KOT {
         nextCheck=DateTime.UtcNow.AddHours(2);
         SetState(ex is System.Net.WebException?"Не удалось связаться с GitHub. Попробуй ещё раз.":ex.Message,true);
         ReportFailure("UPDATE_CHECK",themeStatus,"Проверь подключение к GitHub и повтори проверку.",ex,manual);
-      }finally{checking=false;if(!closed)check.Enabled=!staging;}
+      }finally{checking=false;if(!closed)RefreshActions();}
     }
     async Task Install(){
       if(offer==null||offer.Manifest==null||staging||checking||closed)return;
@@ -185,17 +212,17 @@ namespace KOT {
       try{
         var selected=offer;
         var progress=new Progress<long>(bytes=>{if(!closed&&staging)SetStatus("Загружено: "+SizeText(bytes)+" из "+SizeText(selected.Bytes),false);});
-        stage=await Task.Run(()=>UpdateInstall.Stage(root,selected,n=>((IProgress<long>)progress).Report(n)));
+        stage=await Task.Run(()=>stageUpdate(selected,n=>((IProgress<long>)progress).Report(n)));
         if(closed){UpdateInstall.TryClean(root,stage);return;}
         if(!canClose())throw new IOException("Дождись применения оформления и повтори установку.");
         SetStatus("Файлы проверены. KOT Windows перезапускается.",false);
-        UpdateInstall.Launch(root,stage);stage=null;
+        launchUpdate(stage);stage=null;
         finish();
       }catch(Exception ex){
         if(stage!=null)UpdateInstall.TryClean(root,stage);
         if(!closed)ReportFailure("UPDATE_INSTALL",ex is System.Net.WebException?"Не удалось скачать обновление. Текущая версия не изменена.":ex.Message,
           "Проверь подключение, свободное место и права записи в папку KOT, затем повтори установку.",ex,true);
-      }finally{staging=false;if(!closed){check.Enabled=true;install.Enabled=true;notes.Enabled=true;later.Enabled=true;}}
+      }finally{staging=false;if(!closed)RefreshActions();}
     }
     internal void SetTestOffer(UpdateOffer value){offer=value;SetState("",false);}
     protected override void Dispose(bool disposing){

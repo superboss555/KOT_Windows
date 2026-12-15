@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -124,54 +125,112 @@ namespace KOT {
       bad.files=new[]{m.files[0],m.files[0]};
       Reject(()=>Updates.Validate(bad,bad.version),check,"duplicate path rejected");
     }
+    static async Task WaitUi(Func<bool> ready,string message){
+      var watch=Stopwatch.StartNew();
+      while(!ready()&&watch.ElapsedMilliseconds<10000)await Task.Delay(20);
+      if(!ready())throw new Exception(message);
+    }
     static void Lifecycle(string temp,string bin,Action<bool,string> check){
-      string root=Path.Combine(temp,"lifecycle"),stage=Path.Combine(root,".kot-update-"+Guid.NewGuid().ToString("N"));
-      string payload=Path.Combine(stage,"files");
-      Directory.CreateDirectory(payload);
-      string path=Path.Combine(root,Updates.ApplicationName),newExe=Path.Combine(payload,Updates.ApplicationName);
+      string root=Path.Combine(temp,"lifecycle"),path=Path.Combine(root,Updates.ApplicationName);
+      Directory.CreateDirectory(root);
+      string newExe=Path.Combine(temp,"candidate.exe"),source=Path.Combine(temp,"probe.cs");
       string csc=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),@"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-      string source=Path.Combine(temp,"probe.cs");
-      File.WriteAllText(source,@"using System; using System.IO; using System.Threading; class Probe {
-      static void Main(string[] args) {
-        if(args.Length>0 && args[0]==""--update-finished"") {
-          File.WriteAllText(""restart-proof.txt"",args[0]);return;
+      File.WriteAllText(source,@"using System; using System.IO; using System.Threading; using System.Diagnostics;
+      using System.Reflection; using System.Windows.Forms;
+      #if NEW
+      [assembly:AssemblyFileVersion(""99.0.0.0"")]
+      #else
+      [assembly:AssemblyFileVersion(""1.1.1.0"")]
+      #endif
+      class Probe {
+        [STAThread] static void Main(string[] args) {
+          if(args.Length>0 && args[0]==""--update-finished"") {
+            using(var w=new Form{Opacity=0,Text=""KOT Windows v""+new Version(FileVersionInfo.GetVersionInfo(Application.ExecutablePath).FileVersion).ToString(3)}) {
+              w.Shown+=(s,e)=>{File.WriteAllText(""restart-proof.txt"",w.Text);w.BeginInvoke(new Action(w.Close));};
+              Application.Run(w);
+            }
+            return;
+          }
+          for(int i=0;i<900&&!File.Exists(""release.signal"");i++)Thread.Sleep(70);
         }
-        for(int i=0;i<200&&!File.Exists(""release.signal"");i++)Thread.Sleep(70);
-      }}");
+      }");
       foreach(string exe in new[]{path,newExe}){
-        using(var compiler=QuietProcess(csc,"/nologo /target:winexe /out:\""+exe+"\" \""+source+"\"",root)){
+        string args="/nologo /r:System.Windows.Forms.dll /target:winexe "+(exe==newExe?"/define:NEW ":"")+
+          "/out:\""+exe+"\" \""+source+"\"";
+        using(var compiler=QuietProcess(csc,args,root)){
           compiler.WaitForExit();
           check(compiler.ExitCode==0,"isolated installer fixture compiled");
         }
-        File.AppendAllText(exe,(exe==path?"old":"new")); // Different bytes; no real wallpaper or settings process.
       }
-      string manifest=Path.Combine(stage,"plan.json"),helper=Path.Combine(stage,"installer.exe");
-      File.Copy(Path.Combine(bin,"KOT.Tests.exe"),helper);
       byte[] wanted=File.ReadAllBytes(newExe);
-      var m=new UpdateManifest{schema=1,version="99.0.0",files=new[]{Entry(Updates.ApplicationName,wanted)}};
-      File.WriteAllText(manifest,Updates.Json().Serialize(m));
       string old=Updates.Digest(path),mutex=@"Local\KOT.UpdateTest."+Guid.NewGuid().ToString("N");
+      string marker=Path.Combine(root,"restart-proof.txt");
+      const string tag="v99.0.0";
+      var entry=Entry(Updates.ApplicationName,wanted);
+      var man=new UpdateManifest{schema=1,version="99.0.0",files=new[]{entry}};
+      string name=Updates.AssetName(entry.sha256);
+      var offer=new UpdateOffer{Tag=tag,Manifest=man,Bytes=wanted.Length,
+        Assets=new Dictionary<string,ReleaseAsset>{{name,Asset(tag,name,wanted)}}};
+      Process updater=null;
+      using(var gate=new ManualResetEventSlim(false))
       using(var parent=QuietProcess(path,"",root))
-      using(var updater=QuietProcess(helper,"--updates-worker "+parent.Id+" "+mutex,root)){
-        Thread.Sleep(250);
-        check(!parent.HasExited&&!updater.HasExited&&Updates.Digest(path)==old,"helper waits for previous process before replacing its executable");
-        File.WriteAllText(Path.Combine(root,"release.signal"),"go");
-        if(!updater.WaitForExit(8000)){updater.Kill();throw new Exception("isolated updater timed out");}
-        check(updater.ExitCode==0,"helper exited successfully");
-        string marker=Path.Combine(root,"restart-proof.txt");
-        for(int i=0;i<60&&!File.Exists(marker);i++)Thread.Sleep(50);
-        check(File.Exists(marker)&&Updates.Digest(path)==Hash(wanted),"helper restarted the newly installed executable");
+      using(var form=new Form{Opacity=0,ClientSize=new Size(900,650)}){
+        bool handedOff=false;
+        var page=new UpdatePage(root,temp,true,_=>{},()=>true,()=>{
+          File.WriteAllText(Path.Combine(root,"release.signal"),"go");handedOff=true;
+        },()=>{if(!gate.Wait(3000))throw new IOException("Update check fixture timed out.");return offer;},
+        (selected,progress)=>{
+          try{return UpdateInstall.Stage(root,selected,progress,(version,asset,file)=>File.WriteAllBytes(file,wanted));}
+          catch(Exception ex){Console.Error.WriteLine(ex);throw;}
+        },
+        stage=>{
+          string helper=Path.Combine(stage,"installer.exe");
+          File.Copy(Path.Combine(bin,"KOT.Tests.exe"),helper);
+          updater=QuietProcess(helper,"--updates-worker "+parent.Id+" "+mutex,root);
+          Thread.Sleep(250);
+          if(updater.HasExited)Console.Error.WriteLine("Installer fixture exited early: "+updater.ExitCode);
+          check(!parent.HasExited&&!updater.HasExited&&Updates.Digest(path)==old,"helper waits for previous process before replacing its executable");
+        });
+        form.Controls.Add(page);
+        Exception failed=null;
+        form.Shown+=async (sender,eventArgs)=>{
+          try{
+          var checkButton=(Button)page.Controls.Find("CheckForUpdates",true).Single();
+          var install=(Button)page.Controls.Find("InstallUpdate",true).Single();
+          checkButton.PerformClick();
+          check(!checkButton.Enabled&&!install.Enabled,"install cannot run while update check is pending");
+          gate.Set();
+          await WaitUi(()=>install.Visible&&install.Enabled,"check did not enable the real Install button");
+          install.PerformClick();
+          check(page.Installing,"the enabled Install button invokes the update flow");
+          await WaitUi(()=>handedOff,"clicking Install did not stage and hand off the update");
+          await WaitUi(()=>updater.HasExited&&File.Exists(marker),"isolated updater did not launch the new executable");
+          check(updater.ExitCode==0,"helper exited successfully");
+          check(Updates.Digest(path)==Hash(wanted)&&File.ReadAllText(marker)=="KOT Windows v99.0.0",
+            "clicking Install replaces the executable and opens a window with its new version");
+          }catch(Exception ex){Console.Error.WriteLine(page.Controls.Find("UpdateStatus",true).Single().Text);failed=ex;}
+          finally{form.Close();}
+        };
+        try{Application.Run(form);if(failed!=null)throw failed;}
+        finally{
+          gate.Set();
+          if(!parent.HasExited)File.WriteAllText(Path.Combine(root,"release.signal"),"stop");
+          if(updater!=null){if(!updater.WaitForExit(3000))updater.Kill();updater.Dispose();}
+        }
       }
     }
     static Process QuietProcess(string exe,string args,string cwd){
       return Process.Start(new ProcessStartInfo(exe,args){WorkingDirectory=cwd,UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden});
     }
     static void UI(string temp,string dir,UpdateOffer sample,Action<bool,string> check){
+      string preview=Environment.GetEnvironmentVariable("KOT_TEST_UPDATE_PREVIEW");
+      if(!String.IsNullOrEmpty(preview))File.WriteAllText(Path.Combine(temp,"ui-theme.txt"),"voltage");
       using(var window=new MainForm(new Session(new NoWindowsLook(),dir,temp),dir,false,true,updateData:temp)){
         window.Opacity=0;window.Show();Application.DoEvents();
         var look=(Button)window.Controls.Find("AppearanceTab",true).Single();
         var updates=(Button)window.Controls.Find("UpdatesTab",true).Single();
         var page=(UpdatePage)window.Controls.Find("UpdatesPage",true).Single();
+        check(window.Text=="KOT Windows v"+ReleaseInfo.Version,"application title uses this executable version");
         var previous=window.Controls.Find("SettingsScroll",true).Single();
         int[,] sizes={{520,350,96},{720,600,144},{1280,720,96},{1920,1080,192}};
         check(!page.Visible&&previous.Visible,"appearance is selected initially");
@@ -195,7 +254,7 @@ namespace KOT {
             check(window.KeyboardFocusVisible&&KotButton.KeyboardCue(updates),"keyboard navigation shows the KOT focus marker");
             using(var keyboard=new Bitmap(updates.Width,updates.Height)){
               updates.DrawToBitmap(keyboard,updates.ClientRectangle);
-              check(keyboard.GetPixel(5,5).ToArgb()==MainForm.Acid.ToArgb(),"keyboard marker actually painted");
+              check(keyboard.GetPixel(5,5).ToArgb()==UiPalette.Map(MainForm.Acid).ToArgb(),"keyboard marker actually painted");
               check(keyboard.GetPixel(updates.Width-5,updates.Height/2).ToArgb()==updates.BackColor.ToArgb(),
                 "keyboard navigation never draws a perimeter around the tab");
             }
@@ -210,10 +269,22 @@ namespace KOT {
           }
           var auto=(CheckBox)page.Controls.Find("AutoCheckUpdates",true).Single();
           check(verify.Visible&&auto.Visible&&!auto.Checked&&auto is KotCheckBox&&verify.Width>110,"manual check visible, automation off by default");
-          page.SetTestOffer(sample);
+          page.SetTestOffer(new UpdateOffer{Tag="v99.0.0",Manifest=sample.Manifest,Bytes=sample.Bytes});
           var install=page.Controls.Find("InstallUpdate",true).Single();
           page.ScrollControlIntoView(install);Application.DoEvents();
-          check(install.Visible&&install.Width>85&&!page.HorizontalScroll.Visible,"installation action fits compact/high-DPI layout");
+          check(install.Visible&&install.Enabled&&install.Width>85&&!page.HorizontalScroll.Visible,"installation action fits compact/high-DPI layout");
+          var box=page.Controls.Find("UpdateOffer",true).Single();
+          var offerTitle=page.Controls.Find("OfferTitle",true).Single();
+          var details=page.Controls.Find("OfferDetails",true).Single();
+          var status=page.Controls.Find("UpdateStatus",true).Single();
+          check(!status.Visible&&offerTitle.Bottom<details.Top&&details.Bottom<install.Top&&
+            box.ClientRectangle.Contains(offerTitle.Bounds)&&box.ClientRectangle.Contains(install.Bounds),
+            "offer title, information and primary action are never overpainted or clipped");
+          if(i==2&&!String.IsNullOrEmpty(preview)){
+            using(var frame=new Bitmap(window.Width,window.Height)){
+              window.DrawToBitmap(frame,window.ClientRectangle);frame.Save(preview,System.Drawing.Imaging.ImageFormat.Png);
+            }
+          }
           look.PerformClick();check(!page.Visible&&previous.Visible,"return to appearance without opening a second window");
           page.SetTestOffer(null);
         }
