@@ -87,7 +87,22 @@ namespace KOT {
         }
       }
     }
+    static void CheckPhotoConfirmation(){
+      int writes=0,fallbacks=0,reads=0,waits=0;
+      WindowsLook.ApplyVerifiedPhoto(()=>writes++,()=>fallbacks++,()=>++reads==3,ms=>waits++);
+      Check(writes==1&&fallbacks==0&&reads==3&&waits==2,"delayed native confirmation does not rewrite wallpaper");
+      reads=0;
+      WindowsLook.ApplyVerifiedPhoto(()=>{},()=>fallbacks++,()=>fallbacks>0&&++reads==2,ms=>{});
+      Check(fallbacks==1&&reads==2,"system API fallback must itself be verified");
+      WindowsLook.ApplyVerifiedPhoto(()=>{throw new COMException();},()=>fallbacks++,()=>true,ms=>{});
+      Check(fallbacks==1,"COM error with confirmed result does not overwrite it");
+      Reject(()=>WindowsLook.ApplyVerifiedPhoto(()=>{},()=>{},()=>false,ms=>{}),"unconfirmed fallback is not reported as a success");
+      Reject(()=>WindowsLook.ApplyVerifiedPhoto(()=>{throw new FileNotFoundException();},()=>fallbacks++,()=>true,ms=>{}),
+        "missing file is not a wallpaper API failure");
+      Check(fallbacks==1,"unrelated errors never trigger an alternate write");
+    }
     static void CheckDiagnostics(){
+      CheckPhotoConfirmation();
       string file=Path.Combine(Path.GetTempPath(),"KOT-log-"+Guid.NewGuid().ToString("N")+".log");
       var now=new DateTime(2026,12,15,0,0,0,DateTimeKind.Utc);
       try{
@@ -208,7 +223,7 @@ namespace KOT {
               var until=System.Diagnostics.Stopwatch.StartNew();
               while(until.ElapsedMilliseconds<500&&!form.DesktopFrameActive){Application.DoEvents();System.Threading.Thread.Sleep(15);}
               Check(session.Applied==phase,"form applied "+phase);
-              Check(String.Equals(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase),StringComparison.OrdinalIgnoreCase),"native wallpaper "+phase);
+              Check(WallpaperLayout.Matches(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase)),"native wallpaper "+phase);
               Check(SameRegistry(before,native.Capture()),"untouched shell values "+phase);
               Check(!form.ShellStartShown&&!form.ShellTaskbarShown,"no shell decoration overlays "+phase);
               Check(form.TransitionShown,"loading appears for manual wallpaper changes "+phase);
@@ -217,6 +232,12 @@ namespace KOT {
                 Application.DoEvents();System.Threading.Thread.Sleep(20);
               }
               Check(!form.TransitionShown,"loading clears automatically "+phase);
+              var painted=form.DesktopPaintedFrames;
+              var liveWait=System.Diagnostics.Stopwatch.StartNew();
+              while(liveWait.ElapsedMilliseconds<2500&&form.DesktopPaintedFrames<=painted){
+                Application.DoEvents();System.Threading.Thread.Sleep(20);
+              }
+              Check(form.DesktopFrameActive&&form.DesktopPaintedFrames>painted,"animating desktop "+phase);
             }
             form.ExitKOT();
           }

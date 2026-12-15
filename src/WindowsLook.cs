@@ -241,23 +241,28 @@ namespace KOT {
           targets.Add(id,fitted);
           mixed|=!PathsEqual(image,fitted);
         }
-        bool nativePhotoFailed=false;
-        if(changedMode||!mixed){
-          try{d.SetWallpaper(null,image);}
-          catch(COMException ex){if(!changedMode)throw;Diagnostics.Warning("PHOTO_COM","trying system wallpaper API",ex);nativePhotoFailed=true;}
-        }
-        if(nativePhotoFailed||(d.GetStatus()&2)!=0||IsSpotlight){
-          if(!SystemParametersInfo(20,0,image,3))
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        }
-        if(mixed)foreach(var pair in targets)d.SetWallpaper(pair.Key,pair.Value);
-        if(d.GetPosition()!=4)d.SetPosition(4); // Fill
-        uint after=d.GetStatus();
-        if((after&1)==0||(after&2)!=0||IsSpotlight)
-          throw new IOException("Windows не переключила фон в режим «Фото».");
-        foreach(var target in targets)
-          if(!PathsEqual(d.GetWallpaper(target.Key),target.Value))
-            throw new IOException("Windows не подтвердила применение фотографии.");
+        Action fit=()=>{
+          if(mixed)foreach(var pair in targets)d.SetWallpaper(pair.Key,pair.Value);
+          if(d.GetPosition()!=4)d.SetPosition(4); // Fill
+        };
+        // Explorer may report the previous background immediately after an accepted write.
+        // Neither write depends on the Personalization page being available.
+        ApplyVerifiedPhoto(
+          ()=>{if(changedMode||!mixed)d.SetWallpaper(null,image);fit();},
+          ()=>{
+            string common=image;
+            if(targets.Count==1)foreach(var pair in targets)common=pair.Value;
+            if(!SystemParametersInfo(20,0,common,3))
+              throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if(targets.Count>1)fit();
+            else if(d.GetPosition()!=4)d.SetPosition(4);
+          },
+          ()=>{
+            if((d.GetStatus()&3)!=1||IsSpotlight)return false;
+            foreach(var target in targets)
+              if(!PathsEqual(d.GetWallpaper(target.Key),target.Value))return false;
+            return true;
+          },System.Threading.Thread.Sleep);
         if(changedMode)Diagnostics.Info("PHOTO_SWITCH","photo verified");
       }finally{Marshal.ReleaseComObject(d);}
 #if KOT_SHELL_STYLE
@@ -279,6 +284,23 @@ namespace KOT {
       Dword(Dwm,"AutomaticColorization",0);
       Broadcast();
 #endif
+    }
+    internal static void ApplyVerifiedPhoto(Action set,Action fallback,Func<bool> confirmed,Action<int> wait){
+      try{set();}
+      catch(COMException ex){Diagnostics.Warning("PHOTO_COM","checking before using system wallpaper API",ex);}
+      if(WaitForPhoto(confirmed,wait))return;
+      Diagnostics.Warning("PHOTO_RETRY","trying system wallpaper API after missing confirmation");
+      fallback();
+      if(!WaitForPhoto(confirmed,wait))
+        throw new IOException("Windows не подтвердила применение фона. Настройки оформления не сохранены.");
+    }
+    static bool WaitForPhoto(Func<bool> confirmed,Action<int> wait){
+      for(int i=0;i<7;i++){
+        try{if(confirmed())return true;}
+        catch(COMException){ } // Explorer can briefly rebuild the desktop.
+        if(i<6)wait(100);
+      }
+      return false;
     }
     public void Restore(Original o) {
       var d=Open();
