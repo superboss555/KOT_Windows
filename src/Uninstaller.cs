@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -23,27 +23,52 @@ namespace KOT {
         Add(root,name,files,dirs);
       string assets=Path.Combine(root,"assets");
       Updates.SafeEntry(assets);
-      if(Directory.Exists(assets))foreach(var pack in Directory.GetDirectories(assets,"neon-*")){
+      if(Directory.Exists(assets))foreach(var pack in Directory.GetDirectories(assets,"neon*")){
         string packName=Path.GetFileName(pack);
-        if(packName!="neon-public"&&!System.Text.RegularExpressions.Regex.IsMatch(packName,@"\Aneon-v[1-9][0-9]{0,2}\z"))continue;
+        if(packName!="neon"&&packName!="neon-public"&&!System.Text.RegularExpressions.Regex.IsMatch(packName,@"\Aneon-v[1-9][0-9]{0,2}\z"))continue;
         Updates.SafeEntry(pack);
-        foreach(var entry in new[]{"","underlay","foreground","static","lockscreen","lockscreen-ring","stars"}){
-          string suffix=entry=="foreground"||entry=="static"?".png":entry=="stars"?".txt":".jpg";
+        Add(root,"assets/"+packName+"/signature.png",files,dirs);
+        if(packName==Looks.ArtPack)foreach(string file in Characters.Files())
+          Add(root,"assets/"+packName+"/"+file,files,dirs);
+        if(packName==Looks.ArtPack)foreach(var b in Backdrop.All)
+          if(!b.Original)Add(root,"assets/"+packName+"/background/"+b.FileName,files,dirs);
+        foreach(var entry in new[]{"","underlay","background","shade","foreground","static","lockscreen","lockscreen-ring","stars"}){
+          string suffix=entry=="foreground"||entry=="shade"||entry=="static"?".png":entry=="stars"?".txt":".jpg";
           foreach(var phase in new[]{"dawn","day","dusk","night"})
             Add(root,"assets/"+packName+"/"+(entry==""?"":entry+"/")+phase+suffix,files,dirs);
         }
       }
+      // Interrupted updates may leave private payload and rollback copies.
+      var updateFiles=files.Select(path=>path.Substring(root.Length+1).Replace('\\','/')).Concat(new[]{Updates.ApplicationName}).ToArray();
+      foreach(var stage in Directory.GetDirectories(root,".kot-update-*")){
+        string name=Path.GetFileName(stage);
+        if(!System.Text.RegularExpressions.Regex.IsMatch(name,@"\A\.kot-update-[0-9a-f]{32}\z"))continue;
+        Updates.SafeEntry(stage);
+        if(!File.Exists(Path.Combine(stage,"plan.json"))&&!File.Exists(Path.Combine(stage,"installer.exe")))continue;
+        Add(root,name+"/plan.json",files,dirs);
+        Add(root,name+"/installer.exe",files,dirs);
+        foreach(var branch in new[]{"files","previous"})
+          foreach(var file in updateFiles)
+            Add(root,name+"/"+branch+"/"+file,files,dirs);
+      }
       foreach(var name in new[]{"settings.json","settings.json.tmp","original.json","original.json.tmp",
-        "ui-theme.txt","update-preferences.txt",Diagnostics.FileName,LockScreenSync.BackupFile,LockScreenSync.BackupFile+".tmp"})
+        "scene-presets.json","scene-presets.json.tmp","ui-theme.txt","update-preferences.txt",Diagnostics.FileName,LockScreenSync.BackupFile,LockScreenSync.BackupFile+".tmp"})
         Add(data,name,files,dirs);
       string frames=Path.Combine(data,"monitor-frames");
       Updates.SafeEntry(frames);
-      if(Directory.Exists(frames))foreach(var pack in Directory.GetDirectories(frames)){
-        Updates.SafeEntry(pack);
-        foreach(var frame in Directory.GetFiles(pack,"*.jpg")){
-          Phase phase;
-          if(WallpaperLayout.TryCachedPhase(frame,out phase))
-            Add(data,"monitor-frames/"+Path.GetFileName(pack)+"/"+Path.GetFileName(frame),files,dirs);
+      if(Directory.Exists(frames)){
+        dirs.Add(frames);
+        foreach(var pack in Directory.GetDirectories(frames,"neon*")){
+          string packName=Path.GetFileName(pack);
+          if(packName!="neon"&&packName!="neon-public"&&!System.Text.RegularExpressions.Regex.IsMatch(packName,@"\Aneon-v[1-9][0-9]{0,2}\z"))continue;
+          Updates.SafeEntry(pack);
+          dirs.Add(pack);
+          foreach(var frame in Directory.GetFiles(pack)){
+            Phase phase;Guid id;string cachedPack;
+            if(WallpaperLayout.TryCachedPhase(frame,frames,out phase,out cachedPack)||
+               (Path.GetExtension(frame)==".tmp"&&Guid.TryParseExact(Path.GetFileNameWithoutExtension(frame),"N",out id)))
+              Add(data,"monitor-frames/"+packName+"/"+Path.GetFileName(frame),files,dirs);
+          }
         }
       }
       return "$exe="+Literal(exe)+"\r\n$mutexName="+Literal(mutexName)+"\r\n$pidToWait="+parent+"\r\n$files="+ArrayOf(files)+
@@ -60,12 +85,17 @@ namespace KOT {
     }
     internal static Process Launch(string script){
       string shell=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System),"WindowsPowerShell","v1.0","powershell.exe");
-      string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+      // A complete asset inventory can exceed the Windows process command-line limit.
+      const string readScript="$s=[Console]::In.ReadLine(); & ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($s))))";
+      string encoded=Convert.ToBase64String(Encoding.Unicode.GetBytes(readScript));
       var process=Process.Start(new ProcessStartInfo(shell,"-NoLogo -NoProfile -NonInteractive -EncodedCommand "+encoded){
-        WorkingDirectory=Path.GetTempPath(),UseShellExecute=false,CreateNoWindow=true,WindowStyle=ProcessWindowStyle.Hidden
+        WorkingDirectory=Path.GetTempPath(),UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,WindowStyle=ProcessWindowStyle.Hidden
       });
       if(process==null)throw new IOException("Не удалось запустить удаление KOT Windows.");
-      return process;
+      try{
+        using(var input=process.StandardInput)input.WriteLine(Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
+        return process;
+      }catch{process.Dispose();throw;}
     }
     const string Cleanup=@"
 $ErrorActionPreference='Stop'

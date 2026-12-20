@@ -179,7 +179,7 @@ namespace KOT {
         for(int i=0;i<box.Items.Count;i++)if(((SolarPlace)box.Items[i]).Id==id){match=i;break;}
       box.SelectedIndex=match;
     }
-    void Restore(Preferences saved){
+    internal void Restore(Preferences saved){
       restoring=true;
       var input=saved.Location;
       var source=input!=null&&Enum.IsDefined(typeof(LocationSource),input.Source)?input.Source:LocationSource.Coordinates;
@@ -255,33 +255,39 @@ namespace KOT {
       }
     }
     void Notify(){if(!restoring&&Changed!=null)Changed();}
+    internal bool HasHint {get{return Source==LocationSource.TimeZone?zoneHint.Text.Length>0:Source==LocationSource.City&&cityHint.Text.Length>0;}}
     void UpdateHint(){
       var selected=zones.SelectedItem as SolarPlace;
-      zoneHint.Text=selected==null?"Рассвет и закат рассчитываются для опорной точки пояса.":
-        authority==LocationSource.TimeZone?"Опорная точка: "+selected.Reference+" · время приблизительное.":
-        authority==LocationSource.City?"Часовой пояс выбранного города. Расчёт остаётся по городу.":
-        "Предположительно: ближайший пояс по координатам. Расчёт остаётся по точным координатам.";
-      cityHint.Text=!hasPoint?"Рассвет и закат рассчитываются для выбранного города.":
+      zoneHint.Text=selected==null?"":
+        authority==LocationSource.TimeZone?selected.Reference+" · примерное время":
+        authority==LocationSource.City?"Расчёт по выбранному городу.":
+        "Ближайший пояс. Расчёт по введённым координатам.";
+      cityHint.Text=!hasPoint?"":
         cities.SelectedItem==null?"Поблизости нет города из списка России.":
-        authority==LocationSource.City?"Координаты и пояс подставлены для выбранного города.":
-        "Ближайший город из списка. Точка расчёта не изменена.";
+        authority==LocationSource.City?"":
+        "Ближайший город. Точка расчёта не изменена.";
     }
     internal void ScaleLayout(int value){dpi=value;Arrange();}
     int P(int n){return (int)Math.Round(dpi*n/96.0);}
     void Arrange(){
       int w=ClientSize.Width;
       if(w<10)return;
-      int gap=P(5),width=Math.Min(P(126),Math.Max(1,(w-2*gap)/3));
-      for(int i=0;i<3;i++)sources[i].SetBounds(i*(width+gap),P(4),width,P(30));
-      int fieldWidth=Math.Min(P(154),Math.Max(1,(w-gap)/2));
-      latitudeField.SetBounds(0,P(41),fieldWidth,P(44));
-      longitudeField.SetBounds(fieldWidth+gap,P(41),fieldWidth,P(44));
-      int optionWidth=Math.Min(P(455),w);
+      bool wide=w>=P(800);
+      int gap=P(6),width=Math.Max(1,((wide?w/2:w)-6-2*gap)/3);
+      int left=wide?w/2+3:3,top=P(wide?14:51);
+      for(int i=0;i<3;i++)sources[i].SetBounds(3+i*(width+gap),P(wide?16:5),width,P(40));
+      int optionWidth=Math.Max(1,w-left-3);
+      int fieldWidth=Math.Max(1,(optionWidth-gap)/2);
+      latitudeField.SetBounds(left,top,fieldWidth,P(44));
+      longitudeField.SetBounds(left+fieldWidth+gap,top,fieldWidth,P(44));
       foreach(var box in new[]{zones,cities}){
-        box.ItemHeight=P(24);box.DropDownHeight=P(290);box.DropDownWidth=Math.Max(optionWidth,Math.Min(P(490),Screen.FromControl(this).WorkingArea.Width-P(10)));
-        box.SetBounds(0,P(43),optionWidth,P(30));
+        // Native DropDownList height includes the non-client border.
+        int height=sources[0].Height;
+        box.ItemHeight=height-2*(SystemInformation.Border3DSize.Height+1);
+        box.DropDownHeight=P(290);box.DropDownWidth=Math.Max(optionWidth,Math.Min(P(490),Screen.FromControl(this).WorkingArea.Width-P(10)));
+        box.SetBounds(left,wide?sources[0].Top:top,optionWidth,height);
       }
-      zoneHint.SetBounds(0,P(77),Math.Min(P(640),w),P(30));cityHint.Bounds=zoneHint.Bounds;
+      zoneHint.SetBounds(3,cities.Bottom+P(2),w-6,P(26));cityHint.Bounds=zoneHint.Bounds;
     }
     static bool Number(string text,out double n){
       return Double.TryParse(text.Trim().Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out n)&&!Double.IsNaN(n)&&!Double.IsInfinity(n);
@@ -300,7 +306,7 @@ namespace KOT {
     internal string NeedLocation {get{return Source==LocationSource.Coordinates?"Введи широту и долготу.":Source==LocationSource.City?"Выбери город России.":"Выбери часовой пояс.";}}
     internal string PreviewNote {get{
       var place=authority==LocationSource.TimeZone?zones.SelectedItem as SolarPlace:cities.SelectedItem as SolarPlace;
-      return authority==LocationSource.Coordinates||place==null?"По солнцу в текущий момент":
+      return authority==LocationSource.Coordinates||place==null?"":
         authority==LocationSource.City?"По солнцу · "+place.Name:"По опорной точке · "+place.Reference;
     }}
     internal void FocusEntry(){

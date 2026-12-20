@@ -182,7 +182,7 @@ def desert():
   p.text((x+28,y-h+30),('RELAY 06','BADLANDS','DUST CAMP')[i%3],font=font(20,True),fill=(255,224,105))
  return img
 
-def finish_public():
+def finish_public(export=None):
  import sys
  import numpy as np
  from PIL import ImageDraw, ImageFilter
@@ -205,10 +205,14 @@ def finish_public():
     r=rng.choice([1,2,2,3]); positions.append(f'{x} {y} {r}')
     p.ellipse((x-r,y-r,x+r,y+r),fill=(184,218,243) if r==1 else (217,238,255))
   else: positions=[]
-  (out/'stars'/f'{name}.txt').write_text('\n'.join(positions),encoding='ascii')
+  if not export:(out/'stars'/f'{name}.txt').write_text('\n'.join(positions),encoding='ascii')
   tone0=(22,21,52) if name!='day' else (28,35,57)
   ink=Image.new('RGB',(W,H),tone0)
   alpha=np.clip((ring+18-rad)/44,0,1)**.86*.88
+  if export:
+   ink.putalpha(Image.fromarray(np.uint8(alpha*255)))
+   export(out,name,shape,ink)
+   continue
   shape=Image.composite(ink,shape,Image.fromarray(np.uint8(alpha*255)))
   shape=signature(shape,name).convert("RGB")
   shape.save(out/'underlay'/f'{name}.jpg',quality=94,optimize=True)

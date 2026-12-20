@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Diagnostics;
@@ -14,7 +14,7 @@ namespace KOT {
   internal static class UpdateTests {
     sealed class NoWindowsLook:IWindowsLook {
       public Original Capture(){throw new InvalidOperationException();}
-      public void Apply(Phase phase,string path){throw new InvalidOperationException();}
+      public void Apply(Phase phase,string path,LayerStyle style){throw new InvalidOperationException();}
       public void Restore(Original old){throw new InvalidOperationException();}
     }
     static void Write(string folder,string name,byte[] bytes){
@@ -32,6 +32,21 @@ namespace KOT {
     static void Reject(Action action,Action<bool,string> check,string name){
       try{action();}catch(Exception){check(true,name);return;}
       check(false,name);
+    }
+    internal static void ValidatePackageManifest(string path){
+      var manifest=Updates.Json().Deserialize<UpdateManifest>(File.ReadAllText(path));
+      if(Path.GetFileName(path)==Updates.LegacyManifestName)
+        Updates.ValidateLegacyBridge(manifest,ReleaseInfo.Version);
+      else
+        Updates.Validate(manifest,ReleaseInfo.Version);
+      string root=Path.GetDirectoryName(Path.GetFullPath(path));
+      foreach(var file in manifest.files)
+        if(!Updates.Matches(Path.Combine(root,Updates.AssetName(file.sha256)),file))
+          throw new IOException("Wrong package payload: "+file.path);
+      var exe=manifest.files.Single(f=>f.path==Updates.ApplicationName);
+      if(FileVersionInfo.GetVersionInfo(Path.Combine(root,Updates.AssetName(exe.sha256))).FileVersion!=manifest.version+".0")
+        throw new IOException("Wrong embedded executable version.");
+      Console.WriteLine("Verified {0} package entries: {1}",manifest.files.Length,Path.GetFileName(path));
     }
     internal static void Run(Action<bool,string> check){
       string temp=Path.Combine(Path.GetTempPath(),"kot-update-check-"+Guid.NewGuid().ToString("N"));
@@ -87,12 +102,41 @@ namespace KOT {
       var manual=Updates.Check(app,current,read);
       check(manual!=null&&manual.Manifest==null&&manual.Notes==Updates.ReleasesPage+"/tag/"+tag,"older releases only offer a GitHub link");
       release.assets=assets.ToArray();
-      var offer=Updates.Check(app,current,read);
+      byte[] bridgeExe=Bytes("different migration executable");
+      var oldManifest=new UpdateManifest{schema=1,version=ReleaseInfo.Version,files=new[]{Entry(Updates.ApplicationName,bridgeExe)}};
+      Updates.ValidateLegacyBridge(oldManifest,ReleaseInfo.Version);
+      check(Updates.CanInstall(ReleaseInfo.Version,ReleaseInfo.Version,true)&&
+        !Updates.CanInstall(ReleaseInfo.Version,ReleaseInfo.Version,false)&&
+        !Updates.CanInstall("1.1.4",ReleaseInfo.Version,true),"same-version upgrade is legal only for the temporary bridge");
+      Reject(()=>Updates.ValidateLegacyBridge(m,ReleaseInfo.Version),check,"full manifest cannot accidentally ship as legacy bridge");
+      var oldBytes=Bytes(json.Serialize(oldManifest));
+      var oldAsset=Asset(tag,Updates.LegacyManifestName,oldBytes);
+      var oldExeAsset=Asset(tag,Updates.AssetName(oldManifest.files[0].sha256),bridgeExe);
+      release.assets=new[]{oldAsset,oldExeAsset};
+      var migrationManual=Updates.Check(app,ReleaseInfo.Version,read,true);
+      check(migrationManual!=null&&migrationManual.Manifest==null,"bridge without full assets offers manual completion");
+      release.assets=assets.Concat(new[]{oldAsset,oldExeAsset}).ToArray();
+      Func<string,int,byte[]> migrationRead=(url,max)=>{
+        if(url.EndsWith("/"+Updates.LegacyManifestName,StringComparison.Ordinal))
+          throw new IOException("Modern updater fetched the bridge manifest.");
+        return read(url,max);
+      };
+      var resumed=Updates.Check(app,ReleaseInfo.Version,migrationRead,true);
+      check(resumed.Manifest.files.Length==m.files.Length&&resumed.Changed.Any(f=>f.path==Updates.ApplicationName)&&
+        resumed.Changed.Any(f=>f.path==dawn),"bridge resumes with both application and changed assets from the full manifest");
+      var offer=Updates.Check(app,current,migrationRead);
       check(offer.Changed.Count==3&&offer.Bytes==exe.LongLength+stars.LongLength,"only changed files and deduplicated transfer size");
       var broken=assets[1];string goodLink=broken.browser_download_url;
       broken.browser_download_url="https://example.test/"+broken.name;
       Reject(()=>Updates.Check(app,current,read),check,"unapproved download address rejected");broken.browser_download_url=goodLink;
       Reject(()=>Updates.Check(app,current,(url,max)=>url.EndsWith("/latest")?read(url,max):Bytes("bad")),check,"corrupt manifest rejected");
+      check(Updates.Allowed("assets/neon-v10/background/photo-future-place-day.png")&&
+        Updates.Allowed("assets/neon-v10/foreground/future-character-dawn.png")&&
+        Updates.Allowed("assets/neon-public/background/day.jpg"),"shipping additional art does not require upgrading the updater first");
+      foreach(string unsafePath in new[]{
+        "assets/neon-v9/background/future-day.exe","assets/neon-v9/foreground/NUL.png","assets/neon-v9/foreground/com1.png",
+        "assets/neon-v9/foreground/nested/test.png","assets/neon-v9/foreground/../dawn.jpg","assets/neon-v9/foreground/a.png:stream"})
+        check(!Updates.Allowed(unsafePath),"unsafe artwork destination rejected: "+unsafePath);
       UntrustedManifest(m,check);
       int downloads=0;
       Action<string,ReleaseAsset,string> download=(version,a,path)=>{downloads++;File.WriteAllBytes(path,byFile[a.name]);};
@@ -109,6 +153,7 @@ namespace KOT {
       staged=UpdateInstall.Stage(app,offer,null,download);
       UpdateInstall.Swap(app,Path.Combine(staged,"files"),Path.Combine(staged,"previous"),m);
       check(Updates.Changes(app,m).Count==0,"updated files match release");
+      Reject(()=>Updates.Check(app,ReleaseInfo.Version,migrationRead,true),check,"bridge never stages itself or a no-op executable replacement");
       check(File.ReadAllText(Path.Combine(app,"not-managed.txt"))=="user file","user data not changed");
       check(File.Exists(Path.Combine(staged,"previous",Updates.ApplicationName)),"previous executable retained until restart");
       UpdateInstall.TryClean(app,staged);
@@ -120,6 +165,14 @@ namespace KOT {
     static void UntrustedManifest(UpdateManifest m,Action<bool,string> check){
       var bad=new UpdateManifest{schema=1,version=m.version,files=new[]{m.files[0],Entry("../other.exe",Bytes("bad"))}};
       Reject(()=>Updates.Validate(bad,bad.version),check,"path traversal rejected");
+      bad.files=new[]{Entry(Updates.ApplicationName,Bytes("test")),Entry("README.md",Bytes("file"))};
+      bad.files[0].size=Updates.MaxExe+1;
+      Reject(()=>Updates.Validate(bad,bad.version),check,"oversized executable rejected");
+      bad.files[0].size=Updates.MaxExe;bad.files[1].size=Updates.MaxFile+1;
+      Reject(()=>Updates.Validate(bad,bad.version),check,"asset limit unchanged");
+      bad.files=new[]{bad.files[0],Entry("README.md",Bytes("a")),Entry("ART-CREDITS.md",Bytes("b")),Entry("assets/kot.ico",Bytes("c"))};
+      bad.files[1].size=bad.files[2].size=Updates.MaxFile;
+      Reject(()=>Updates.Validate(bad,bad.version),check,"aggregate limit enforced");
       bad.files=new[]{m.files[0],Entry(@"assets\kot.ico",Bytes("bad"))};
       Reject(()=>Updates.Validate(bad,bad.version),check,"non-canonical package path rejected");
       bad.files=new[]{m.files[0],m.files[0]};
@@ -167,10 +220,14 @@ namespace KOT {
       string marker=Path.Combine(root,"restart-proof.txt");
       const string tag="v99.0.0";
       var entry=Entry(Updates.ApplicationName,wanted);
-      var man=new UpdateManifest{schema=1,version="99.0.0",files=new[]{entry}};
+      byte[] replacementArt=Bytes("verified separate wallpaper asset");
+      var wallpaper=Entry("assets/neon-v9/background/day.jpg",replacementArt);
+      Write(root,wallpaper.path,Bytes("previous wallpaper asset"));
+      var man=new UpdateManifest{schema=1,version="99.0.0",files=new[]{entry,wallpaper}};
       string name=Updates.AssetName(entry.sha256);
-      var offer=new UpdateOffer{Tag=tag,Manifest=man,Bytes=wanted.Length,
-        Assets=new Dictionary<string,ReleaseAsset>{{name,Asset(tag,name,wanted)}}};
+      string wallpaperName=Updates.AssetName(wallpaper.sha256);
+      var offer=new UpdateOffer{Tag=tag,Manifest=man,Bytes=wanted.Length+replacementArt.Length,
+        Assets=new Dictionary<string,ReleaseAsset>{{name,Asset(tag,name,wanted)},{wallpaperName,Asset(tag,wallpaperName,replacementArt)}}};
       Process updater=null;
       using(var gate=new ManualResetEventSlim(false))
       using(var parent=QuietProcess(path,"",root))
@@ -183,7 +240,7 @@ namespace KOT {
           File.WriteAllText(Path.Combine(root,"release.signal"),"go");handedOff=true;
         },()=>{if(!gate.Wait(3000))throw new IOException("Update check fixture timed out.");return offer;},
         (selected,progress)=>{
-          try{return UpdateInstall.Stage(root,selected,progress,(version,asset,file)=>File.WriteAllBytes(file,wanted));}
+          try{return UpdateInstall.Stage(root,selected,progress,(version,asset,file)=>File.WriteAllBytes(file,asset.name==name?wanted:replacementArt));}
           catch(Exception ex){Console.Error.WriteLine(ex);throw;}
         },
         stage=>{
@@ -212,6 +269,8 @@ namespace KOT {
           check(updater.ExitCode==0,"helper exited successfully");
           check(Updates.Digest(path)==Hash(wanted)&&File.ReadAllText(marker)=="KOT Windows v99.0.0",
             "clicking Install replaces the executable and opens a window with its new version");
+          check(Updates.Digest(Path.Combine(root,wallpaper.path))==wallpaper.sha256,
+            "the same in-app update replaces a separate wallpaper asset");
           }catch(Exception ex){Console.Error.WriteLine(page.Controls.Find("UpdateStatus",true).Single().Text);failed=ex;}
           finally{form.Close();}
         };

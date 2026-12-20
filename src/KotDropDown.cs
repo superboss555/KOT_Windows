@@ -11,11 +11,11 @@ namespace KOT {
       Divider=Color.FromArgb(53,41,83), ArrowWell=Color.FromArgb(36,27,63),
       Row=Color.FromArgb(27,21,45), Alternate=Color.FromArgb(31,24,51), Chosen=Color.FromArgb(55,39,80);
     readonly string placeholder;
-    readonly ListFrame frame=new ListFrame();
+    readonly ListFrame frame;
     bool hover,open;
 
     internal KotDropDown(string name,string label,string placeholder){
-      Name=name;AccessibleName=label;this.placeholder=placeholder;
+      Name=name;AccessibleName=label;this.placeholder=placeholder;frame=new ListFrame(this);
       DropDownStyle=ComboBoxStyle.DropDownList;DrawMode=DrawMode.OwnerDrawFixed;
       FlatStyle=FlatStyle.Flat;BackColor=Field;ForeColor=MainForm.Ink;
       MaxDropDownItems=12;IntegralHeight=true;
@@ -23,18 +23,49 @@ namespace KOT {
     }
     static int Px(Graphics g,int units){return Math.Max(1,(int)Math.Round(units*g.DpiX/96.0));}
     static readonly TextFormatFlags TextFlags=TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|TextFormatFlags.NoPadding;
+    internal Func<object,Image> Thumbnail;
+    internal Func<int,string> GroupHeading;
+    internal Func<object,Image> ScrollThumbnail;
+    internal static double ScrollPosition(double from,double to,double progress){
+      double remaining=1-Math.Max(0,Math.Min(1,progress));
+      return to+(from-to)*remaining*remaining*remaining;
+    }
+    protected override void OnMeasureItem(MeasureItemEventArgs e){
+      base.OnMeasureItem(e);
+      if(Thumbnail!=null)e.ItemHeight=Px(e.Graphics,68);
+      if(GroupHeading!=null&&GroupHeading(e.Index)!=null)e.ItemHeight+=Px(e.Graphics,34);
+    }
     protected override void OnDrawItem(DrawItemEventArgs e){
       int index=e.Index;
       if(e.Bounds.Width<4||e.Bounds.Height<3)return;
       bool face=(e.State&DrawItemState.ComboBoxEdit)!=0;
       if(face)return;
-      bool highlighted=(e.State&DrawItemState.Selected)!=0;
+      PaintRow(e.Graphics,e.Font,index,e.Bounds,(e.State&DrawItemState.Selected)!=0);
+    }
+    void PaintRow(Graphics g,Font font,int index,Rectangle area,bool highlighted){
+      string heading=GroupHeading==null?null:GroupHeading(index);
+      if(heading!=null){
+        var band=new Rectangle(area.X,area.Y,area.Width,Px(g,34));
+        int gap=Px(g,5);
+        using(var fill=new SolidBrush(UiPalette.Map(ArrowWell)))g.FillRectangle(fill,band);
+        var label=new Rectangle(band.X,band.Y+gap,band.Width,band.Height-2*gap);
+        using(var fill=new SolidBrush(UiPalette.Map(MainForm.Acid)))g.FillRectangle(fill,label);
+        using(var bold=new Font(font,FontStyle.Bold))
+          DrawText(g,heading,bold,label,UiPalette.Map(Field));
+        area.Y+=band.Height;area.Height-=band.Height;
+      }
       using(var fill=new SolidBrush(highlighted?UiPalette.Map(Chosen):(index%2==0?UiPalette.Map(Row):UiPalette.Map(Alternate))))
-        e.Graphics.FillRectangle(fill,e.Bounds);
+        g.FillRectangle(fill,area);
       if(highlighted)using(var marker=new SolidBrush(UiPalette.Map(MainForm.Acid)))
-        e.Graphics.FillRectangle(marker,e.Bounds.X,e.Bounds.Y,Px(e.Graphics,3),e.Bounds.Height);
-      if(index>=0&&index<Items.Count)
-        DrawText(e.Graphics,GetItemText(Items[index]),e.Font,e.Bounds,UiPalette.Map(MainForm.Ink));
+        g.FillRectangle(marker,area.X,area.Y,Px(g,3),area.Height);
+      if(index<0||index>=Items.Count)return;
+      if(Thumbnail!=null){
+        var thumb=(ScrollThumbnail??Thumbnail)(Items[index]);
+        int pad=Px(g,5),h=Math.Max(1,area.Height-2*pad),w=thumb==null?h*16/9:h*thumb.Width/thumb.Height;
+        if(thumb!=null)g.DrawImage(thumb,area.X+2*pad,area.Y+pad,w,h);
+        area.X+=w+2*pad;area.Width-=w+2*pad;
+      }
+      DrawText(g,GetItemText(Items[index]),font,area,UiPalette.Map(MainForm.Ink));
     }
     static void DrawText(Graphics g,string text,Font font,Rectangle area,Color color){
       int pad=Px(g,10),left=pad;
@@ -76,9 +107,14 @@ namespace KOT {
         g.DrawLines(arrow,new[]{new Point(center-arm,middle-dir*arm/2),new Point(center,middle+dir*arm/2),
           new Point(center+arm,middle-dir*arm/2)});
       }
-      DrawText(g,SelectedIndex>=0?GetItemText(SelectedItem):placeholder,Font,new Rectangle(0,0,sep,h),
+      string label=SelectedIndex>=0?GetItemText(SelectedItem):placeholder;
+      var preset=SelectedItem as ScenePreset;
+      if(preset!=null&&preset.BuiltIn&&w<Px(g,320))
+        label="Базовый · "+Looks.Names[(int)preset.Picture];
+      DrawText(g,label,Font,new Rectangle(0,0,sep,h),
         SelectedIndex>=0&&Enabled?UiPalette.Map(MainForm.Ink):UiPalette.Map(MainForm.Muted));
     }
+    internal void RefreshThumbnails(){frame.RefreshContent();}
     void AttachList(){
       if(!IsHandleCreated)return;
       var info=new ComboInfo{Size=Marshal.SizeOf(typeof(ComboInfo))};
@@ -97,6 +133,7 @@ namespace KOT {
     protected override void OnGotFocus(EventArgs e){Invalidate();base.OnGotFocus(e);}
     protected override void OnLostFocus(EventArgs e){Invalidate();base.OnLostFocus(e);}
     protected override void OnHandleDestroyed(EventArgs e){frame.Detach();base.OnHandleDestroyed(e);}
+    protected override void Dispose(bool disposing){try{base.Dispose(disposing);}finally{if(disposing)frame.Dispose();}}
     // Let WinForms paint the face into its buffer, not over an already visible native frame.
     protected override void OnPaintBackground(PaintEventArgs e){}
     protected override void OnPaint(PaintEventArgs e){PaintField(e.Graphics);}
@@ -117,10 +154,21 @@ namespace KOT {
     }
 
     sealed class ListFrame:NativeWindow {
+      readonly KotDropDown owner;
+      readonly Timer motion=new Timer{Interval=15};
+      readonly System.Diagnostics.Stopwatch elapsed=new System.Diagnostics.Stopwatch();
+      double origin,position;
+      int destination;
+      int[] offsets;
+      internal ListFrame(KotDropDown owner){this.owner=owner;motion.Tick+=(s,e)=>Advance();}
+      internal void Dispose(){Detach();motion.Dispose();}
+      internal void RefreshContent(){
+        if(Handle!=IntPtr.Zero&&IsWindowVisible(Handle))RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0001);
+      }
       internal void Attach(IntPtr list){if(Handle==list)return;Detach();AssignHandle(list);}
       int wheelRemainder,thumbAnchor,firstRow;
       bool dragging,barPress;
-      internal void ResetScroll(){wheelRemainder=0;dragging=barPress=false;}
+      internal void ResetScroll(){if(motion.Enabled)motion.Stop();wheelRemainder=0;dragging=barPress=false;}
       internal void Detach(){ResetScroll();if(Handle!=IntPtr.Zero)ReleaseHandle();}
 
       int Top{get{return (int)SendMessage(Handle,0x018e,IntPtr.Zero,IntPtr.Zero);}}
@@ -144,20 +192,86 @@ namespace KOT {
           var range=new RangeInfo{Size=Marshal.SizeOf(typeof(RangeInfo)),Mask=2};
           lines=GetScrollInfo(Handle,1,ref range)?Math.Max(1,(int)range.Page-1):1;
         }
-        if(lines>0)SetTop(Top-steps*lines);
+        if(lines<=0)return;
+        if(owner.ScrollThumbnail==null){SetTop(Top-steps*lines);return;}
+        var bounds=new RangeInfo{Size=Marshal.SizeOf(typeof(RangeInfo)),Mask=3};
+        if(!GetScrollInfo(Handle,1,ref bounds))return;
+        bool active=motion.Enabled;
+        int current=active?destination:Top;
+        int next=Math.Max(bounds.Min,Math.Min(current-steps*lines,bounds.Max-Math.Max(0,(int)bounds.Page-1)));
+        if(next==current)return;
+        if(!active){
+          offsets=new int[owner.Items.Count+1];
+          for(int i=0;i<owner.Items.Count;i++)
+            offsets[i+1]=offsets[i]+owner.GetItemHeight(i);
+          position=offsets[current];
+        }
+        origin=position;destination=next;elapsed.Restart();motion.Start();
+      }
+      void Advance(){
+        if(Handle==IntPtr.Zero||!IsWindowVisible(Handle)){motion.Stop();return;}
+        double progress=elapsed.Elapsed.TotalMilliseconds/150;
+        if(progress>=1){FinishMotion();return;}
+        position=ScrollPosition(origin,offsets[destination],progress);
+        RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0101);
+      }
+      void FinishMotion(){
+        if(!motion.Enabled)return;
+        motion.Stop();SetTop(destination);
+        RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x0101);
+      }
+      int RowAt(int offset){
+        int match=Array.BinarySearch(offsets,offset);
+        return match>=0?match:~match-1;
+      }
+      void PaintMotion(){
+        Rect box;
+        if(!GetClientRect(Handle,out box)||box.Right<1||box.Bottom<1)return;
+        int offset=(int)Math.Round(position),first=RowAt(offset);
+        using(var g=Graphics.FromHwnd(Handle))
+        using(var buffer=BufferedGraphicsManager.Current.Allocate(g,new Rectangle(0,0,box.Right,box.Bottom))){
+          var view=buffer.Graphics;
+          view.Clear(UiPalette.Map(Row));
+          for(int i=first;i<owner.Items.Count&&offsets[i]-offset<box.Bottom;i++)
+            owner.PaintRow(view,owner.Font,i,new Rectangle(0,offsets[i]-offset,box.Right,offsets[i+1]-offsets[i]),
+              i==owner.SelectedIndex);
+          buffer.Render(g);
+        }
       }
       protected override void WndProc(ref Message m){
         int message=m.Msg;
-        // Windows may capture the popup for its opening animation before it is visible.
-        // Give that capture our frame instead of asking the default proc to paint one.
-        if(message==0x0317&&m.WParam!=IntPtr.Zero&&(m.LParam.ToInt64()&2)!=0){
-          IntPtr flags=m.LParam;
-          m.LParam=(IntPtr)(flags.ToInt64()&~2L);
-          try{base.WndProc(ref m);}finally{m.LParam=flags;}
-          Rect bounds;
-          if(GetWindowRect(Handle,out bounds))
-            using(var g=Graphics.FromHdc(m.WParam))PaintFrame(g,bounds);
-          return;
+        if(motion.Enabled){
+          if(message==0x000f){PaintMotion();ValidateRect(Handle,IntPtr.Zero);m.Result=IntPtr.Zero;return;}
+          if(message==0x0200){m.Result=IntPtr.Zero;return;}
+          if(message==0x0201){
+            int y=unchecked((short)(m.LParam.ToInt64()>>16)),row=RowAt((int)Math.Round(position)+y);
+            if(y>=0&&row>=0&&row<owner.Items.Count){
+              FinishMotion();owner.SelectedIndex=row;owner.DroppedDown=false;m.Result=IntPtr.Zero;return;
+            }
+          }
+          if(message==0x0100||message==0x0115||message==0x00a1)FinishMotion();
+        }
+        // Windows snapshots the popup before showing it, including any partial last row.
+        if((message==0x0317||message==0x0318)&&m.WParam!=IntPtr.Zero){
+          Rect bounds,client;
+          if(GetWindowRect(Handle,out bounds)&&GetClientRect(Handle,out client)){
+            bool frame=message==0x0317&&(m.LParam.ToInt64()&2)!=0;
+            using(var g=Graphics.FromHdc(m.WParam)){
+              if(message==0x0318||(m.LParam.ToInt64()&4)!=0){
+                int inset=frame?Math.Max(0,(bounds.Bottom-bounds.Top-client.Bottom)/2):0;
+                using(var fill=new SolidBrush(UiPalette.Map(Row)))
+                  g.FillRectangle(fill,0,0,frame?bounds.Right-bounds.Left:client.Right,client.Bottom+2*inset);
+                int y=inset;
+                for(int i=Math.Max(0,Top);i<owner.Items.Count&&y<client.Bottom+inset;i++){
+                  int height=owner.GetItemHeight(i);
+                  owner.PaintRow(g,owner.Font,i,new Rectangle(inset,y,client.Right,height),i==owner.SelectedIndex);
+                  y+=height;
+                }
+              }
+              if(frame)PaintFrame(g,bounds);
+            }
+            m.Result=IntPtr.Zero;return;
+          }
         }
         if(message==0x0085||message==0x0086){
           RepaintFrame();m.Result=message==0x0086?(IntPtr)1:IntPtr.Zero;return;
@@ -272,6 +386,8 @@ namespace KOT {
     [DllImport("user32.dll")]static extern bool GetScrollBarInfo(IntPtr window,int objectId,ref ScrollInfo info);
     [DllImport("user32.dll")]static extern bool GetComboBoxInfo(IntPtr window,ref ComboInfo info);
     [DllImport("user32.dll")]static extern bool GetWindowRect(IntPtr window,out Rect rect);
+    [DllImport("user32.dll")]static extern bool GetClientRect(IntPtr window,out Rect rect);
+    [DllImport("user32.dll")]static extern bool ValidateRect(IntPtr window,IntPtr rect);
     [DllImport("user32.dll")]static extern IntPtr GetWindowDC(IntPtr window);
     [DllImport("user32.dll")]static extern int ReleaseDC(IntPtr window,IntPtr dc);
   }

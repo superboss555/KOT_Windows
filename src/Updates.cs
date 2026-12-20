@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -44,11 +44,21 @@ namespace KOT {
   internal static class Updates {
     const string Api="https://api.github.com/repos/superboss555/KOT_Windows/releases/latest";
     internal const string ReleasesPage="https://github.com/superboss555/KOT_Windows/releases";
-    internal const string ManifestName="kot-update.json", ApplicationName="KOT Windows.exe";
-    internal const long MaxFile=128L*1024*1024, MaxTotal=400L*1024*1024;
+    internal const string ManifestName="kot-update-v2.json", LegacyManifestName="kot-update.json", ApplicationName="KOT Windows.exe";
+    // The executable and the versioned artwork are distributed as separate files.
+    internal const long MaxFile=128L*1024*1024, MaxExe=256L*1024*1024, MaxTotal=512L*1024*1024;
     static readonly Regex Hex=new Regex(@"\A[0-9a-f]{64}\z",RegexOptions.CultureInvariant);
     static readonly Regex StableVersion=new Regex(@"\A(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\z",RegexOptions.CultureInvariant);
-    static readonly Regex ArtPath=new Regex(@"\Aassets/neon-v[1-9][0-9]{0,2}/(?:(?:dawn|day|dusk|night)\.jpg|(?:underlay|lockscreen|lockscreen-ring)/(?:dawn|day|dusk|night)\.jpg|(?:foreground|static)/(?:dawn|day|dusk|night)\.png|stars/(?:dawn|day|dusk|night)\.txt)\z",RegexOptions.CultureInvariant);
+    const string PhaseName=@"(?:dawn|day|dusk|night)";
+    const string Slug=@"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?";
+    // These folders contain data only. Allow future art names, but never arbitrary
+    // file extensions, subdirectories, relative paths or DOS device names.
+    static readonly Regex ArtPath=new Regex(@"\Aassets/neon-(?:public|v[1-9][0-9]{0,2})/(?:"+
+      PhaseName+@"\.jpg|signature\.png|"+
+      @"(?:background|underlay|lockscreen|lockscreen-ring)/"+PhaseName+@"\.jpg|"+
+      @"background/(?:photo-"+PhaseName+@"\.jpg|"+Slug+"-"+PhaseName+@"\.png)|"+
+      @"foreground/(?!(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\.)"+Slug+@"\.png|"+
+      @"(?:shade|static)/"+PhaseName+@"\.png|stars/"+PhaseName+@"\.txt)\z",RegexOptions.CultureInvariant);
     internal static JavaScriptSerializer Json(){return new JavaScriptSerializer{MaxJsonLength=1024*1024,RecursionLimit=24};}
     internal static bool Allowed(string p){
       return p==ApplicationName||p=="assets/kot.ico"||p=="README.md"||p=="ART-CREDITS.md"||p=="LOCATION-DATA-LICENSE.md"||p=="Restart-KOT.ps1"||
@@ -56,6 +66,25 @@ namespace KOT {
     }
     internal static bool IsNewer(string next,string current){
       return next!=null&&current!=null&&StableVersion.IsMatch(next)&&StableVersion.IsMatch(current)&&new Version(next)>new Version(current);
+    }
+    internal static bool CanInstall(string next,string current,bool bridge){
+      return IsNewer(next,current)||(bridge&&next!=null&&next==current&&StableVersion.IsMatch(next));
+    }
+    internal static bool IsBridge {
+      get {
+#if KOT_UPDATE_BRIDGE
+        return true;
+#else
+        return false;
+#endif
+      }
+    }
+    internal static void ValidateLegacyBridge(UpdateManifest m,string version){
+      Validate(m,version);
+      // The 1.1.4 validator accepts only its original paths, a maximum of
+      // 100 entries and 128 MiB per file. An EXE-only manifest is compatible.
+      if(m.files.Length!=1||m.files[0].path!=ApplicationName||m.files[0].size>MaxFile)
+        throw new InvalidDataException("The 1.1.4 bridge manifest must contain only a compatible executable.");
     }
     internal static bool HashValid(string hash){return hash!=null&&Hex.IsMatch(hash);}
     internal static string AssetName(string hash){return "kot-file-"+hash+".bin";}
@@ -82,12 +111,13 @@ namespace KOT {
       }catch(FileNotFoundException){}catch(DirectoryNotFoundException){}
     }
     internal static void Validate(UpdateManifest m,string version){
-      if(m==null||m.schema!=1||m.version!=version||version==null||!StableVersion.IsMatch(version)||m.files==null||m.files.Length<1||m.files.Length>100)
+      if(m==null||m.schema!=1||m.version!=version||version==null||!StableVersion.IsMatch(version)||m.files==null||m.files.Length<1||m.files.Length>512)
         throw new InvalidDataException("Некорректный список файлов обновления.");
       var paths=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       long total=0;
       foreach(var f in m.files){
-        if(f==null||!Allowed(f.path)||!paths.Add(f.path)||!HashValid(f.sha256)||f.size<0||f.size>MaxFile||(f.path==ApplicationName&&f.size==0))
+        if(f==null||!Allowed(f.path)||!paths.Add(f.path)||!HashValid(f.sha256)||f.size<0||
+           (f.path==ApplicationName?f.size==0||f.size>MaxExe:f.size>MaxFile))
           throw new InvalidDataException("Некорректное описание файла обновления.");
         total+=f.size;
         if(total>MaxTotal)throw new InvalidDataException("Слишком большой пакет обновления.");
@@ -103,13 +133,13 @@ namespace KOT {
       return changed;
     }
     internal static UpdateOffer Check(string root,string current){
-      return Check(root,current,(url,limit)=>Read(url,limit));
+      return Check(root,current,(url,limit)=>Read(url,limit),IsBridge);
     }
-    internal static UpdateOffer Check(string root,string current,Func<string,int,byte[]> read){
+    internal static UpdateOffer Check(string root,string current,Func<string,int,byte[]> read,bool bridge=false){
       var json=Json();
       var release=json.Deserialize<GitHubRelease>(Encoding.UTF8.GetString(read(Api,1024*1024)));
       if(release==null||release.draft||release.prerelease||release.tag_name==null||!release.tag_name.StartsWith("v",StringComparison.Ordinal)
-        ||!IsNewer(release.tag_name.Substring(1),current))return null;
+        ||!CanInstall(release.tag_name.Substring(1),current,bridge))return null;
       var offer=new UpdateOffer{Tag=release.tag_name};
       var assets=new Dictionary<string,ReleaseAsset>(StringComparer.Ordinal);
       foreach(var a in release.assets??new ReleaseAsset[0]){
@@ -131,6 +161,8 @@ namespace KOT {
         Link(offer.Tag,asset);
       }
       offer.Manifest=m;offer.Assets=assets;offer.Changed=Changes(root,m);
+      if(bridge&&!offer.Changed.Exists(file=>file.path==ApplicationName))
+        throw new InvalidDataException("В релизе нет основного приложения для завершения обновления.");
       var needed=new HashSet<string>(StringComparer.Ordinal);
       foreach(var f in offer.Changed)if(needed.Add(f.sha256))offer.Bytes+=f.size;
       return offer;

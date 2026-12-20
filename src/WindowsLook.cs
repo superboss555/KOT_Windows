@@ -76,7 +76,8 @@ namespace KOT {
         };
       }finally{Marshal.ReleaseComObject(d);}
     }
-    public static void RefreshArt(string app) {
+    public static void RefreshArt(string app,LayerStyle style=null,Phase? active=null,ISet<string> added=null,Action<MonitorState> remember=null) {
+      if(style==null)style=new Session(new WindowsLook(),app,Uninstaller.UserData).Config.Layers.Desktop;
       var d=Open();
       try{
         uint flags=d.GetStatus();
@@ -87,6 +88,13 @@ namespace KOT {
           string current=d.GetWallpaper(id);
           string replacement=Looks.RefreshPath(app,current);
           Phase oldPhase;
+          if(active.HasValue&&added!=null&&added.Contains(id)){
+            if(replacement==null&&!WallpaperLayout.TryCachedPhase(current,out oldPhase)&&
+                !Array.Exists(Looks.Files,file=>PathsEqual(current,Path.Combine(app,"assets",Looks.ArtPack,file))||
+                  PathsEqual(current,Path.Combine(app,"assets",Looks.ArtPack,"static",Path.ChangeExtension(file,".png")))))
+              remember(new MonitorState{Id=id,Wallpaper=current});
+            replacement=Looks.ApplyImagePath(app,active.Value);
+          }
           if(replacement==null&&WallpaperLayout.TryCachedPhase(current,out oldPhase))
             replacement=Looks.ApplyImagePath(app,oldPhase);
           if(replacement==null&&!String.IsNullOrEmpty(current))
@@ -97,7 +105,7 @@ namespace KOT {
               }
             }
           if(replacement!=null&&File.Exists(replacement)){
-            replacement=WallpaperLayout.NativeFrame(replacement,MonitorSize(d,id));
+            replacement=WallpaperLayout.NativeFrame(replacement,Display(d,id),style);
             if(!PathsEqual(current,replacement))d.SetWallpaper(id,replacement);
             if(!PathsEqual(d.GetWallpaper(id),replacement))
               throw new IOException("Wallpaper update did not persist.");
@@ -105,9 +113,35 @@ namespace KOT {
         }
       }finally{Marshal.ReleaseComObject(d);}
     }
-    static Size MonitorSize(IDesktopWallpaper d,string id){
+    internal static void TrimFrames(IEnumerable<string> original){
+      try{
+        var paths=new List<string>(original);
+        paths.Add(LockScreenSync.ReadImage());
+        var d=Open();
+        try{
+          for(uint i=0;i<d.GetMonitorDevicePathCount();i++)paths.Add(d.GetWallpaper(d.GetMonitorDevicePathAt(i)));
+        }finally{Marshal.ReleaseComObject(d);}
+        WallpaperLayout.TrimFrames(paths);
+      }catch(Exception ex){Diagnostics.Warning("FRAME_CACHE","cleanup skipped",ex);}
+    }
+    static DisplayTarget Display(IDesktopWallpaper d,string id){
       Rect rect;d.GetMonitorRECT(id,out rect);
-      return new Size(Math.Max(0,rect.Right-rect.Left),Math.Max(0,rect.Bottom-rect.Top));
+      var bounds=Rectangle.FromLTRB(rect.Left,rect.Top,rect.Right,rect.Bottom);
+      return new DisplayTarget(id,bounds,System.Windows.Forms.Screen.FromRectangle(bounds).WorkingArea);
+    }
+    internal static List<DisplayTarget> Displays(){
+      var d=Open();
+      try{
+        var list=new List<DisplayTarget>();
+        uint count=d.GetMonitorDevicePathCount();
+        for(uint i=0;i<count;i++){
+          var target=Display(d,d.GetMonitorDevicePathAt(i));
+          if(target.Size.Width>0&&target.Size.Height>0)list.Add(target);
+        }
+        list.Sort((a,b)=>a.Bounds.Location==Point.Empty?-1:b.Bounds.Location==Point.Empty?1:String.CompareOrdinal(a.Id,b.Id));
+        if(list.Count==0)throw new IOException("Нет подключённых мониторов.");
+        return list;
+      }finally{Marshal.ReleaseComObject(d);}
     }
     static string PrimaryMonitor(IDesktopWallpaper d) {
       uint count=d.GetMonitorDevicePathCount();
@@ -226,7 +260,7 @@ namespace KOT {
     static int Abgr(Color c) {return unchecked((int)0xff000000)|(c.B<<16)|(c.G<<8)|c.R;}
 
     // Никаких замен системных файлов, перезапуска Explorer или повышения прав.
-    public void Apply(Phase p,string image) {
+    public void Apply(Phase p,string image,LayerStyle style) {
       var d=Open();
       try{
         uint count=d.GetMonitorDevicePathCount();
@@ -237,7 +271,7 @@ namespace KOT {
         bool mixed=false;
         for(uint i=0;i<count;i++){
           string id=d.GetMonitorDevicePathAt(i);
-          string fitted=WallpaperLayout.NativeFrame(image,MonitorSize(d,id));
+          string fitted=WallpaperLayout.NativeFrame(image,Display(d,id),style);
           targets.Add(id,fitted);
           mixed|=!PathsEqual(image,fitted);
         }
@@ -328,15 +362,15 @@ namespace KOT {
         }
         bool enable=o.Enabled&&hasImage;
         foreach(var target in targets)
-          if(!String.IsNullOrEmpty(target.Value)&&!PathsEqual(target.Value,d.GetWallpaper(target.Key)))
-            d.SetWallpaper(target.Key,target.Value);
+          if((enable||!String.IsNullOrEmpty(target.Value))&&!PathsEqual(target.Value,d.GetWallpaper(target.Key)))
+            d.SetWallpaper(target.Key,target.Value??String.Empty);
         if(d.GetBackgroundColor()!=o.Color)d.SetBackgroundColor(o.Color);
         if(d.GetPosition()!=o.Position)d.SetPosition(o.Position);
         if(((d.GetStatus()&1)!=0)!=enable)d.Enable(enable);
         if(((d.GetStatus()&1)!=0)!=enable)
           throw new IOException("Windows не подтвердила состояние рабочего стола. Снимок сохранён.");
         if(enable)foreach(var target in targets)
-          if(!String.IsNullOrEmpty(target.Value)&&!PathsEqual(target.Value,d.GetWallpaper(target.Key)))
+          if(!PathsEqual(target.Value,d.GetWallpaper(target.Key)))
             throw new IOException("Windows не подтвердила прежние обои. Снимок сохранён.");
       }finally{Marshal.ReleaseComObject(d);}
 #if KOT_SHELL_STYLE

@@ -1,4 +1,4 @@
-﻿param([switch]$Test,[switch]$Public,[switch]$RequireGameArt,[string]$OutputDirectory=$PSScriptRoot)
+param([switch]$Test,[switch]$Public,[switch]$RequireGameArt,[switch]$Bridge,[string]$OutputDirectory=$PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $OutputDirectory -PathType Container)) { New-Item -Path $OutputDirectory -ItemType Directory | Out-Null }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -7,9 +7,33 @@ $out = Join-Path $OutputDirectory 'KOT Windows.exe'
 $icon = Join-Path $PSScriptRoot 'assets\kot.ico'
 $manifest = Join-Path $PSScriptRoot 'src\KOT.manifest'
 $defines = @()
+if ($Bridge) { $defines += '/define:KOT_UPDATE_BRIDGE'; if ($Test) { throw 'Bridge cannot be a test build.' } }
 $gameArt = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'assets\neon-v9') -PathType Container
 if ($RequireGameArt -and ($Public -or !$gameArt)) { throw 'The release requires assets/neon-v9; generic artwork is not allowed.' }
 if ($Public -or !$gameArt) { $defines += '/define:KOT_PUBLIC_RELEASE' }
+# Ship only known, external art. Staged builds are independently runnable.
+$pack = if ($Public -or !$gameArt) { 'neon-public' } else { 'neon-v9' }
+$artFiles = @('signature.png')
+foreach ($phase in 'dawn','day','dusk','night') {
+    $artFiles += @("$phase.jpg","background/$phase.jpg","underlay/$phase.jpg","foreground/$phase.png",
+        "shade/$phase.png","static/$phase.png","lockscreen-ring/$phase.jpg","stars/$phase.txt")
+    if ($pack -eq 'neon-v9') { $artFiles += "lockscreen/$phase.jpg" }
+}
+if ($pack -eq 'neon-v9') { $artFiles += & (Join-Path $PSScriptRoot 'art\Backgrounds.ps1') }
+if ($pack -eq 'neon-v9') { $artFiles += & (Join-Path $PSScriptRoot 'art\Characters.ps1') }
+if (!$Bridge) {
+    $relativeFiles = @('assets/kot.ico') + @($artFiles | ForEach-Object { "assets/$pack/$_" })
+    foreach ($relative in $relativeFiles) {
+        $source = Join-Path $PSScriptRoot $relative
+        $dest = Join-Path $OutputDirectory $relative
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing external art: $relative" }
+        if ([IO.Path]::GetFullPath($source) -eq [IO.Path]::GetFullPath($dest)) { continue }
+        if ((Test-Path -LiteralPath $dest -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $source).Hash -eq (Get-FileHash -LiteralPath $dest).Hash) { continue }
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
+        Copy-Item -LiteralPath $source -Destination $dest -Force
+    }
+}
 $main = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' -File | ForEach-Object FullName)
 $refs = @('/r:System.dll','/r:System.Core.dll','/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:System.Web.Extensions.dll','/r:Accessibility.dll')
 $wpf = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\WPF'

@@ -13,6 +13,9 @@ namespace KOT {
       System.Text.RegularExpressions.RegexOptions.IgnoreCase|System.Text.RegularExpressions.RegexOptions.CultureInvariant);
     internal const string BackupFile="original-lockscreen.png";
     string desired,attempted,confirmed;
+    LayerStyle currentStyle;
+    Phase? currentPhase;
+    System.Drawing.Size currentSize;
     int retryAt;
     CancellationTokenSource operation;
     Task pending;
@@ -22,16 +25,26 @@ namespace KOT {
       return Path.Combine(app,"assets",Looks.ArtPack,"lockscreen-ring",Looks.Files[(int)phase]);
     }
 
-    internal void ObserveStaticStartup(string app,string desktop){
+    internal void ObserveStaticStartup(string app,string desktop,LayerStyle style=null){
       foreach(Phase phase in Enum.GetValues(typeof(Phase))){
         if(WallpaperLayout.Matches(desktop,Looks.ApplyImagePath(app,phase))||Same(desktop,Looks.ImagePath(app,phase))){
-          Observe(Mode.Static,phase,app);return;
+          Observe(Mode.Static,phase,app,style);return;
         }
       }
     }
 
-    internal void Observe(Mode mode,Phase? applied,string app){
-      string next=mode!=Mode.Base&&applied.HasValue?ImagePath(app,applied.Value):null;
+    internal void Observe(Mode mode,Phase? applied,string app,LayerStyle style=null){
+      if(mode==Mode.Base)applied=null;
+      var size=style==null?System.Drawing.Size.Empty:System.Windows.Forms.Screen.PrimaryScreen.Bounds.Size;
+      if(currentPhase==applied&&currentStyle==style&&size==currentSize){Poll();return;}
+      string next=null;
+      if(applied.HasValue){
+        try{
+          next=style==null?ImagePath(app,applied.Value):WallpaperLayout.NativeFrame(Looks.ApplyImagePath(app,applied.Value),
+            new DisplayTarget(size),style,null,true);
+        }catch(Exception ex){Failure=ex;Diagnostics.Error("LOCK_FRAME",ex);return;}
+      }
+      currentStyle=style;currentPhase=applied;currentSize=size;
       int now=Environment.TickCount;
       if(!Same(next,desired)){
         desired=next;confirmed=null;retryAt=now;Failure=null;
@@ -58,7 +71,7 @@ namespace KOT {
       });
     }
 
-    internal static bool IsKotImage(string path){return !String.IsNullOrEmpty(path)&&KotImage.IsMatch(path.Replace('\\','/'));}
+    internal static bool IsKotImage(string path){return !String.IsNullOrEmpty(path)&&(KotImage.IsMatch(path.Replace('\\','/'))||WallpaperLayout.IsLockFrame(path));}
     static void PreserveOriginal(string data){
       if(IsKotImage(ReadImage()))return;
       string backup=Path.Combine(data,BackupFile),temp=backup+".tmp";

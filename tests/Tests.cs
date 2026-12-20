@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -15,7 +15,7 @@ namespace KOT {
       public Original Capture(){
         Captures++;return new Original{Position=3,Color=42,Enabled=true,Monitors=new List<MonitorState>(),Registry=new List<SavedValue>()};
       }
-      public void Apply(Phase p,string image){Applies++;if(FailNext){FailNext=false;throw new IOException("Test");}Last=p;}
+      public void Apply(Phase p,string image,LayerStyle style){Applies++;if(FailNext){FailNext=false;throw new IOException("Test");}Last=p;}
       public void Restore(Original before){if(FailRestore)throw new IOException("Mock restore failure");Check(before.Color==42 && before.Position==3,"snapshot retained");Restores++;Last=null;}
     }
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -60,13 +60,28 @@ namespace KOT {
         File.WriteAllText(backup,"backup");
         Check(LockScreenSync.RestoreSource(img,data,stock)==backup,"saved lock screen is preferred over fallback");
         var mutex=@"Local\KOT.Uninstall.Test."+Guid.NewGuid().ToString("N");
+        string stage=Path.Combine(root,".kot-update-"+Guid.NewGuid().ToString("N"));
+        string stagedExe=Path.Combine(stage,"files",Updates.ApplicationName);
+        Directory.CreateDirectory(Path.GetDirectoryName(stagedExe));
+        foreach(var file in new[]{stagedExe,Path.Combine(stage,"plan.json")})File.WriteAllText(file,"test");
+        string frames=Path.Combine(data,"monitor-frames",Looks.ArtPack);
+        Directory.CreateDirectory(frames);
+        string cache=Path.Combine(frames,Looks.ArtPack+"_day_1920x1080_test.jpg");
+        string temp=Path.Combine(frames,Guid.NewGuid().ToString("N")+".tmp");
+        foreach(var file in new[]{cache,temp})File.WriteAllText(file,"test");
         var script=Uninstaller.Prepare(root,data,0,mutex);
-        // A base-mode settings file may be written after uninstall preparation.
-        File.WriteAllText(Path.Combine(data,"settings.json"),"base");
+        // Settings and their temporary file may be written after uninstall preparation.
+        foreach(var file in new[]{"settings.json","scene-presets.json","scene-presets.json.tmp"})
+          File.WriteAllText(Path.Combine(data,file),"base");
+        Check(System.Text.Encoding.Unicode.GetByteCount(script)>24576,"asset inventory exceeds a Windows encoded command line");
         using(var process=Uninstaller.Launch(script))
           Check(process.WaitForExit(18000)&&process.ExitCode==0,"real cleanup helper completes on an isolated fixture");
         Check(!File.Exists(exe)&&!File.Exists(img)&&!File.Exists(backup)&&!File.Exists(Path.Combine(data,"settings.json")),
           "cleanup removes app assets and settings");
+        Check(!Directory.Exists(stage),"cleanup removes a stale owned update stage");
+        Check(!Directory.Exists(Path.Combine(data,"monitor-frames")),"cleanup removes cached wallpaper and orphaned render temporary");
+        Check(!File.Exists(Path.Combine(data,"scene-presets.json"))&&!File.Exists(Path.Combine(data,"scene-presets.json.tmp")),
+          "cleanup removes scene presets and their temporary file");
         Check(File.Exists(unrelated)&&File.Exists(unrelatedData)&&File.Exists(stock),
           "cleanup leaves unrelated files and recovery source untouched");
       }finally{Directory.Delete(fixture,true);}
@@ -116,7 +131,252 @@ namespace KOT {
         Check(lines[0].StartsWith("2026-12-15T00:00:00Z ",StringComparison.Ordinal),"log keeps full records");
       }finally{File.Delete(file);}
     }
+    [StructLayout(LayoutKind.Sequential)]
+    struct ComboInfo {public int Size;public Rectangle Item,Button;public int State;public IntPtr Combo,Edit,List;}
+    [DllImport("user32.dll")]static extern bool GetComboBoxInfo(IntPtr hwnd,ref ComboInfo info);
+    [DllImport("user32.dll")]static extern bool GetClientRect(IntPtr hwnd,out Rectangle rect);
+    static void CheckPopup(ComboBox box){
+      box.DroppedDown=true;
+      try{
+        var info=new ComboInfo{Size=Marshal.SizeOf(typeof(ComboInfo))};
+        Rectangle rect;
+        if(!GetComboBoxInfo(box.Handle,ref info)||!GetClientRect(info.List,out rect))throw new Exception(box.Name);
+        using(var image=new Bitmap(rect.Width,rect.Height)){
+          foreach(int message in new[]{0x317,0x318}){
+            using(var g=Graphics.FromImage(image)){
+              g.Clear(Color.White);
+              var dc=g.GetHdc();
+              try{SendMessage(info.List,message,dc,(IntPtr)(message==0x317?14:4));}finally{g.ReleaseHdc(dc);}
+            }
+            Check(image.GetPixel(rect.Width-2,rect.Height-1).ToArgb()!=Color.White.ToArgb(),"popup bottom "+box.Name+" "+message);
+          }
+        }
+      }finally{box.DroppedDown=false;}
+    }
+    static void CheckSceneSelection(){
+      string data=Path.Combine(Path.GetTempPath(),"KOT-scene-"+Guid.NewGuid().ToString("N"));
+      try{
+        var fake=new Fake();
+        string root=AppDomain.CurrentDomain.BaseDirectory;
+        var session=new Session(fake,root,data);
+        session.Config.Layers.Desktop.Ring=false;
+        session.Select(Mode.Base,Phase.Dawn,false,0,0,DateTimeOffset.Now,false);
+        session=new Session(fake,root,data);
+        using(var form=new MainForm(session,root,false,true,updateData:data)){
+          bool paintedHidden=false;
+          form.Opacity=.01;
+          form.Controls.Find("SettingsLayout",true).Single().Paint+=(s,e)=>{if(form.Opacity==0)paintedHidden=true;};
+          form.Show();
+          Check(paintedHidden,"finish painting controls before revealing settings");
+          Check(form.Opacity==.01,"restore window opacity");
+          form.Opacity=0;form.SelectSolarPreview(46.3,48.0);
+          foreach(string name in new[]{"SolarPresetDawn","SolarPresetDay","SolarPresetDusk","SolarPresetNight","SinglePreset","TimeZonePicker","CityPicker"})
+            CheckPopup((ComboBox)form.Controls.Find(name,true).Single());
+          ((Button)form.Controls.Find("SceneLibrary",true).Single()).PerformClick();
+          Check(!form.Controls.Find("ManagePreset",true).Single().Visible,"empty library hides preset actions");
+          ((Button)form.Controls.Find("CreatePreset",true).Single()).PerformClick();
+          var editor=(LayerEditor)form.Controls.Find("LayerEditor",true).Single();
+          var picker=(ComboBox)editor.Controls.Find("WallpaperScene",true).Single();
+          foreach(string name in new[]{"WallpaperScene","LayerMonitor","LayerScope","LayerSection","LayerObject","LayerCharacter","LayerPose","RingTint","LineTint","LineTrackTint","LineContourTint"})
+            CheckPopup((ComboBox)editor.Controls.Find(name,true).Single());
+          var ordered=picker.Items.Cast<Backdrop>().ToArray();
+          var sort=(ComboBox)editor.Controls.Find("WallpaperSceneSort",true).Single();
+          var selection=picker.SelectedItem;
+          var originalPhase=editor.FixedScene;
+          var language=StringComparer.Create(System.Globalization.CultureInfo.GetCultureInfo("ru-RU"),true);
+          sort.SelectedIndex=2;
+          Check(picker.Items.Cast<Backdrop>().SequenceEqual(ordered.OrderBy(b=>b.Photo).ThenBy(b=>b.Time).ThenBy(b=>b.Name,language)),
+            "combined group, phase, name sort");
+          sort.SelectedIndex=3;
+          Check(picker.Items.Cast<Backdrop>().SequenceEqual(ordered.OrderBy(b=>b.Name,language)),"name sort across groups");
+          Check(ReferenceEquals(picker.SelectedItem,selection)&&editor.FixedScene==originalPhase,"reordering retains selected scene");
+          sort.SelectedIndex=0;
+          Check(picker.Items.Cast<Backdrop>().SequenceEqual(ordered),"restore default grouped sorting");
+          Check(ordered.SequenceEqual(Backdrop.All.OrderBy(b=>b.Photo).ThenBy(b=>b.Place).ThenBy(b=>b.Time)),"background order");
+          Check(ordered.Single(b=>b.Original&&b.Time==Phase.Day).Name=="Лагерь Альдекальдо · День","camp label");
+          foreach(var b in ordered)Check(((KotDropDown)picker).Thumbnail(b)!=null,"thumbnail "+b.Name);
+#if !KOT_PUBLIC_RELEASE
+          var cast=(ComboBox)editor.Controls.Find("LayerCharacter",true).Single();
+          Check(cast.Items.Count==18&&cast.SelectedIndex==0,"original cat selected");
+          cast.DroppedDown=true;
+          Check(editor.HasOpenSelector,"escape closes character dropdown before leaving editor");
+          cast.DroppedDown=false;
+          cast.SelectedIndex=8;
+          Check(editor.Draft.Desktop.Character==8&&editor.Draft.Lock.Character==0,"desktop character independent of lock screen");
+          var pose=(ComboBox)editor.Controls.Find("LayerPose",true).Single();
+          Check(pose.SelectedIndex==0&&pose.Items.Count==5,"automatic pose by default");
+          Check(pose.Items.Cast<string>().SequenceEqual(new[]{"По времени суток","Поза 1","Поза 2","Поза 3","Поза 4"}),"numbered manual poses");
+          cast.SelectedIndex=11;
+          Check(!pose.Enabled&&Characters.FileName(11,"day")==Characters.FileName(11,"night"),"badges have no poses");
+          cast.SelectedIndex=8;
+          Check(pose.Enabled,"poses available again");
+          picker.SelectedItem=Backdrop.All[(int)Phase.Dawn];
+          pose.SelectedIndex=3;
+          Check(editor.FixedScene==Phase.Dawn&&editor.Draft.Desktop.Pose==3&&editor.Draft.Lock.Pose==0,
+            "dusk pose on dawn wallpaper, lock independent");
+#endif
+          picker.SelectedItem=ordered.FirstOrDefault(b=>b.Photo&&b.Time==Phase.Night&&b.Place==0)??Backdrop.All[(int)Phase.Night];
+          editor.Draft.Desktop.CatOpacity=44;editor.Draft.Lock.CatOpacity=31;
+          var save=(Button)editor.Controls.Find("SaveScene",true).Single();
+          save.PerformClick();Check(!editor.IsDisposed,"empty name rejected");
+          editor.PresetName.Text=" Мой город ";save.PerformClick();
+          Check(editor.IsDisposed&&fake.Applies==0&&session.Config.Mode==Mode.Base,"save without applying");
+          var managed=(ComboBox)form.Controls.Find("ManagePreset",true).Single();
+          CheckPopup(managed);
+          Check(managed.Visible&&managed.Items.Count==1&&managed.Text=="Мой город","only user presets in library");
+          ((Button)form.Controls.Find("CloseLibrary",true).Single()).PerformClick();
+          form.SelectPreview(Phase.Day);
+          var single=(ComboBox)form.Controls.Find("SinglePreset",true).Single();
+          single.SelectedIndex=4;
+          Check(single.Text=="Мой город"&&form.PreviewPath==Looks.ImagePath(root,Phase.Night)&&fake.Applies==0,"manual preset preview");
+          form.ApplySelectedLook();
+          Check(fake.Applies==1&&fake.Last==Phase.Night&&session.Config.Layers.Lock.CatOpacity==31,"apply with lock layers");
+          form.SelectPreview(Phase.Dusk);
+          form.SelectSolarPreview(46.3,48.0);
+          var day=(ComboBox)form.Controls.Find("SolarPresetDay",true).Single();
+          day.SelectedIndex=4;
+          Check(form.PreviewPath==Looks.ImagePath(root,Phase.Night),"day slot previews its assigned night");
+          form.ApplySelectedLook();
+          Check(session.Config.Scenes.Solar[0]==Looks.Pictures[0],"display label stays out of settings");
+          Check(session.Config.Scenes.Solar[1]=="Мой город"&&session.Config.Scenes.Single=="Мой город","separate solar slots");
+        }
+        var reload=new Session(fake,root,data);
+        Check(reload.Config.Mode==Mode.Dynamic&&reload.Choices().Length==5,"reload assignments");
+        var layers=reload.Choices()[4].Layers;
+#if !KOT_PUBLIC_RELEASE
+        Check(layers.Desktop.Character==8&&layers.Lock.Character==0,"character survives save and restart");
+        Check(layers.Desktop.Pose==3&&layers.Lock.Pose==0,"fixed pose survives scene change, save and restart");
+#endif
+        Check(layers.Desktop.Background==layers.Lock.Background&&
+          (Backdrop.All.Length==4||layers.Desktop.Background=="photo-center-night.png"),"background survives save and restart");
+        bool rejected=false;
+        try{reload.SaveScene("мой город",Phase.Dawn,new WallpaperLayers(),false);}catch(ArgumentException){rejected=true;}
+        Check(rejected,"duplicate rejected");
+        var noon=new DateTimeOffset(2026,6,21,9,0,0,TimeSpan.Zero);
+        reload.Tick(noon);
+        Check(reload.Applied==Phase.Night&&reload.Config.Layers.Desktop.CatOpacity==44,"day mapped to custom night");
+        int count=fake.Applies;
+        reload.Tick(noon.AddHours(12));
+        Check(reload.Applied==Phase.Night&&fake.Applies==count+1&&reload.Config.Layers.Desktop.CatOpacity==100,"same picture switches layers");
+        using(var form=new MainForm(reload,root,false,true,()=>noon,data)){
+          form.Opacity=0;form.Show();
+          Func<string,Control> control=n=>form.Controls.Find(n,true).Single();
+          Action<string> click=n=>((Button)control(n)).PerformClick();
+          click("SceneLibrary");
+          Check(control("ManagePreset").Text=="Мой город","library follows preview");
+          control("RenameField").Text="Ночной город";click("RenamePreset");
+          Check(control("SolarPresetDay").Text=="Ночной город"&&control("SinglePreset").Text=="Ночной город","rename both pickers");
+          click("EditPreset");
+          var editPicker=(ComboBox)control("WallpaperScene");
+          Check(((Backdrop)editPicker.SelectedItem).FileName==(layers.Desktop.Background??"night.jpg"),"reopen by background, not list position");
+          editPicker.SelectedItem=Backdrop.All[(int)Phase.Dusk];
+          click("SaveScene");
+          Check(control("ManagePreset").Text=="Ночной город"&&form.PreviewPath==Looks.ImagePath(root,Phase.Dusk),"edit replaces preset in preview");
+          click("CloseLibrary");
+          Check(fake.Applies==count+1,"library doesn't apply to Windows");
+        }
+        reload=new Session(fake,root,data);
+        Check(reload.Config.Scenes.Solar[1]=="Ночной город"&&reload.Config.Scenes.Single=="Ночной город"&&
+          reload.Choices()[4].Picture==Phase.Dusk&&reload.Choices()[4].Layers.Lock.CatOpacity==31,"library persists with assignments");
+        reload.Tick(noon);
+        var active=reload.Choices()[4];
+        Check(ScenePlan.Key("a|b","c",null)!=ScenePlan.Key("a","b|c",null),"preset names with separators cannot collide");
+        reload.Config.Layers.Desktop.Group["monitor-a"]=new LayerPosition{X=.4,Y=.6,Scale=84};
+        reload.Config.Layers.Desktop.Group["monitor-b"]=new LayerPosition{X=.3,Y=.7,Scale=93};
+        reload.Config.Layers.Desktop.Lettering["monitor-a"]=new LayerPosition{X=.8,Y=.3,Scale=51};
+        var specific=active.Layers.Copy();
+        specific.Desktop.Group["monitor-b"]=new LayerPosition{X=.2,Y=.8,Scale=91};
+        var applied=specific.WithMissingPositions(reload.Config.Layers);
+        Check(applied.Desktop.Group["monitor-a"].Scale==84&&applied.Desktop.Lettering["monitor-a"].X==.8,"missing monitor positions kept");
+        Check(applied.Desktop.Group["monitor-b"].Scale==91&&!specific.Desktop.Group.ContainsKey("monitor-a"),"explicit monitor positions win without mutating preset");
+        specific.Desktop.Set(false,"",new LayerPosition{X=.5,Scale=99});
+        Check(specific.WithMissingPositions(reload.Config.Layers).Desktop.Group.Count==1,"explicit all-monitors position wins");
+        if(Backdrop.All.Length>4){
+          var independentlyStyled=new WallpaperLayers();
+          independentlyStyled.Lock.Background=Backdrop.All.First(b=>b.Photo&&b.Time==Phase.Dawn).FileName;
+          using(var editor=new LayerEditor(root,Phase.Dawn,true,independentlyStyled,new List<DisplayTarget>{new DisplayTarget(new Size(1920,1080))}))
+            Check(editor.Draft.Lock.Background==independentlyStyled.Lock.Background,"opening constructor does not overwrite lock background");
+        }
+        count=fake.Applies;
+        var edited=active.Layers.Copy();
+        edited.Desktop.CatOpacity=47;edited.Lock.CatOpacity=35;
+        active=reload.SaveScene(active.Name,Phase.Day,edited,false,active);
+        Check(reload.NeedsChange(noon),"active edited picture is pending");
+        reload.Tick(noon);
+        Check(fake.Applies==count+1&&reload.Current(noon)==Phase.Day&&
+          reload.Config.Layers.Desktop.CatOpacity==47&&reload.Config.Layers.Lock.CatOpacity==35,
+          "active edit applies picture and both layers automatically");
+        edited=active.Layers.Copy();edited.Desktop.CatOpacity=55;
+        active=reload.SaveScene(active.Name,Phase.Day,edited,true,active);
+        reload.Tick(noon);
+        Check(fake.Applies==count+2&&reload.Config.Layers.Desktop.CatOpacity==55&&!reload.Config.ReduceMotion,
+          "same-picture edit updates effects and layers");
+        reload.Tick(noon);Check(fake.Applies==count+2,"unchanged template does not repaint");
+        Check(reload.Config.Layers.Desktop.Group["monitor-a"].X==.4&&reload.Config.Layers.Desktop.Group["monitor-a"].Scale==84&&
+          reload.Config.Layers.Desktop.Lettering["monitor-a"].Scale==51&&!active.Layers.Desktop.Group.ContainsKey("monitor-a"),
+          "reapplying an edited template preserves the previous missing-monitor positions without changing the template");
+        using(var form=new MainForm(reload,root,false,true,()=>noon,data)){
+          form.Opacity=0;form.Show();
+          Func<string,Control> control=n=>form.Controls.Find(n,true).Single();
+          ((Button)control("SceneLibrary")).PerformClick();
+          ((Button)control("EditPreset")).PerformClick();
+          ((LayerEditor)control("LayerEditor")).Draft.Desktop.CatOpacity=63;
+          ((Button)control("SaveScene")).PerformClick();
+          Check(fake.Applies==count+3&&reload.Config.Layers.Desktop.CatOpacity==63,
+            "saving an active template in the library immediately applies it");
+        }
+        reload.Select(Mode.Static,Phase.Day,true,46.3,48,noon);
+        active=reload.Choices()[4];edited=active.Layers.Copy();edited.Lock.CatOpacity=51;
+        count=fake.Applies;reload.SaveScene(active.Name,active.Picture,edited,true,active);
+        reload.Tick(noon);
+        Check(fake.Applies==count+1&&reload.Config.Layers.Lock.CatOpacity==51,
+          "static active template also updates automatically");
+        reload.Select(Mode.Dynamic,Phase.Night,true,46.3,48,noon);
+        Reject(()=>reload.DeleteScene(reload.Choices()[0]),"protect base scene");
+        reload.DeleteScene(reload.Choices()[4]);
+        reload=new Session(fake,root,data);
+        Check(reload.Choices().Length==4&&reload.Config.Scenes.Solar[1]==Looks.Pictures[1]&&
+          reload.Config.Scenes.Single==Looks.Pictures[3],"delete reassigns both modes");
+        reload.SaveScene("Пропажа",Phase.Night,new WallpaperLayers(),false);
+        var lost=new ScenePlan();lost.Solar[1]="Пропажа";
+        reload.Select(Mode.Dynamic,Phase.Night,true,46.3,48,noon,scenes:lost);
+        File.Delete(Path.Combine(data,"scene-presets.json"));
+        reload=new Session(fake,root,data);reload.Tick(noon);
+        Check(reload.Applied==Phase.Day&&reload.Choices().Length==4,"lost template falls back to slot");
+        var empty=new Session(fake,data,data);
+        count=fake.Applies;empty.Tick(noon);
+        Check(empty.Choices().Length==0&&fake.Applies==count,"no assets leaves desktop intact");
+        string pack=Path.Combine("assets",Looks.ArtPack);
+        foreach(string file in new[]{"dusk.jpg","background/dusk.jpg","shade/dusk.png","foreground/dusk.png","signature.png"}){
+          var path=Path.Combine(data,pack,file);
+          Directory.CreateDirectory(Path.GetDirectoryName(path));
+          File.Copy(Path.Combine(root,pack,file),path);
+        }
+        empty.Tick(noon);
+        Check(fake.Last==Phase.Dusk&&empty.Choices().Length==1,"missing art uses remaining intact scene");
+        File.WriteAllText(Path.Combine(data,"scene-presets.json"),"{broken");
+        var broken=new Session(fake,root,data);
+        Reject(()=>broken.SaveScene("Test",Phase.Day,new WallpaperLayers(),false),"protect damaged preset file");
+        Check(broken.Choices().Length==4&&File.ReadAllText(Path.Combine(data,"scene-presets.json"))=="{broken","builtins survive malformed file");
+      }finally{Directory.Delete(data,true);}
+    }
     [STAThread] static int Main(string[] args) {
+      try{return Run(args);}
+      catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+    }
+    static int Run(string[] args) {
+      if(args.Length==2&&args[0]=="--characters"){
+        WallpaperLayoutTests.CharacterSheet(args[1],Check);
+        Console.WriteLine("Characters: "+checks+" checks passed.");return 0;
+      }
+      if(args.Length==2&&args[0]=="--backgrounds"){
+        WallpaperLayoutTests.Backgrounds(args[1],Check);
+        Console.WriteLine("Backgrounds: "+checks+" checks passed.");return 0;
+      }
+      if(args.Length==1&&args[0]=="--wallpaper-layout"){
+        WallpaperLayoutTests.Run(Check);
+        Console.WriteLine("Wallpaper layout: "+checks+" checks passed.");return 0;
+      }
       if(args.Length==1&&args[0]=="--error-window"){
         var old=UiPalette.Current;
         try{
@@ -148,6 +408,9 @@ namespace KOT {
         return UpdateInstall.RunHelper(Int32.Parse(args[1]),args[2]);
       if(args.Length==1&&args[0]=="--updates"){
         UpdateTests.Run(Check);Console.WriteLine("Updates: {0} checks passed.",checks);return 0;
+      }
+      if(args.Length==2&&args[0]=="--validate-update-manifest"){
+        UpdateTests.ValidatePackageManifest(args[1]);return 0;
       }
       if(args.Length==1&&args[0]=="--updates-live"){
         var result=Updates.Check(AppDomain.CurrentDomain.BaseDirectory,ReleaseInfo.Version);
@@ -279,7 +542,7 @@ namespace KOT {
               }
               Check(manager.Applied==phase&&manager.Config.Mode==Mode.Static,"native phase "+phase);
               Check(form.ShellStartShown&&form.ShellTaskbarShown,"native Start button and taskbar still skinned in "+phase);
-              Check(String.Equals(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase),StringComparison.OrdinalIgnoreCase),"Windows shows the expected phase");
+              Check(WallpaperLayout.Matches(WindowsLook.ReadDesktop().Path,Looks.ApplyImagePath(folder,phase)),"Windows shows the expected phase");
               var stable=System.Diagnostics.Stopwatch.StartNew();
               int frames=0;
               while(stable.ElapsedMilliseconds<700){
@@ -464,9 +727,16 @@ namespace KOT {
         Console.WriteLine("Native base return and round trip verified: "+restored);
         return 0;
       }
-      if(args.Length==1&&args[0]=="--settings-layout"){
+      if(args.Length==1&&args[0]=="--scene-selection"){
         Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-        SettingsLayoutTests.Run(Check);
+        CheckSceneSelection();
+        Console.WriteLine("Scene selection: "+checks+" checks passed.");
+        return 0;
+      }
+      if(args.Length==1&&(args[0]=="--settings-layout"||args[0]=="--settings-layout-supported")){
+        Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+        SettingsLayoutTests.Run(Check,args[0]=="--settings-layout");
+        CheckSceneSelection();
         Console.WriteLine("Settings layout: "+checks+" checks passed.");
         return 0;
       }
@@ -475,7 +745,7 @@ namespace KOT {
         var path=WindowsLook.ReadDesktop().Path;
         var current=false;
         foreach(Phase phase in Enum.GetValues(typeof(Phase)))
-          if(String.Equals(path,Looks.ApplyImagePath(artRoot,phase),StringComparison.OrdinalIgnoreCase)||
+          if(WallpaperLayout.Matches(path,Looks.ApplyImagePath(artRoot,phase))||
              String.Equals(path,Looks.ImagePath(artRoot,phase),StringComparison.OrdinalIgnoreCase)){
             Console.WriteLine("Active KOT wallpaper: "+Looks.ArtPack+" / "+phase);current=true;break;
           }
@@ -510,7 +780,7 @@ namespace KOT {
           Directory.CreateDirectory(Path.GetDirectoryName(target));
           using(var art=WallpaperArt.Open(file))
           using(var frame=new Bitmap(art.Size.Width,art.Size.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
-          using(var canvas=new WallpaperFrame(art,frame.Size,new Rectangle(Point.Empty,frame.Size),Color.Black)){
+          using(var canvas=new WallpaperFrame(art,frame.Size,Color.Black)){
             if(art.Foreground==null)throw new Exception("Missing layers: "+p);
             using(var g=Graphics.FromImage(frame))canvas.Paint(g,p,0,true,false);
             frame.Save(target,System.Drawing.Imaging.ImageFormat.Png);
@@ -529,7 +799,7 @@ namespace KOT {
             using(var art=WallpaperArt.Open(Looks.ImagePath(folder,phase)))
             using(var preview=new Bitmap(dims.Width,dims.Height))
             using(var pg=Graphics.FromImage(preview))
-            using(var frame=new WallpaperFrame(art,preview.Size,new Rectangle(Point.Empty,preview.Size),Color.Black)){
+            using(var frame=new WallpaperFrame(art,preview.Size,Color.Black)){
               Check(art.Foreground!=null && art.Size==new Size(2560,1440),"layers for "+phase);
               Check(art.UsesV7Motion&&(phase==Phase.Day?art.PaintedStars.Length==0:art.PaintedStars.Length>0),"scene-specific painted stars "+phase);
               frame.Paint(pg,phase,2.6+i*.45,true,true);
@@ -541,7 +811,7 @@ namespace KOT {
         using(var art=WallpaperArt.Open(Looks.ImagePath(folder,Phase.Day)))
         using(var screen=new Bitmap(art.Size.Width,art.Size.Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
         using(var g=Graphics.FromImage(screen))
-        using(var frame=new WallpaperFrame(art,screen.Size,new Rectangle(Point.Empty,screen.Size),Color.Black)){
+        using(var frame=new WallpaperFrame(art,screen.Size,Color.Black)){
           for(int i=0;i<6;i++)frame.Paint(g,Phase.Day,i*.016,true,true);
           var watch=System.Diagnostics.Stopwatch.StartNew();
           for(int i=0;i<90;i++)frame.Paint(g,Phase.Day,i*.016,true,true);
@@ -556,7 +826,7 @@ namespace KOT {
           using(var art=WallpaperArt.Open(Looks.ImagePath(AppDomain.CurrentDomain.BaseDirectory,phase)))
           using(var first=new Bitmap(2560,1440))
           using(var second=new Bitmap(2560,1440))
-          using(var frame=new WallpaperFrame(art,first.Size,new Rectangle(Point.Empty,first.Size),Color.Black)){
+          using(var frame=new WallpaperFrame(art,first.Size,Color.Black)){
             Check(art.Foreground!=null&&art.Size==first.Size,"layers "+phase);
             using(var g=Graphics.FromImage(first))frame.Paint(g,phase,0,false,true);
             using(var g=Graphics.FromImage(second))frame.Paint(g,phase,4.6,false,true);
@@ -896,7 +1166,7 @@ namespace KOT {
           Console.WriteLine("UI rendered; "+checks+" preview checks passed without applying a system theme.");return 0;
         }finally{Directory.Delete(tmp,true);}
       }
-      var rect=LiveDesktop.Fill(new Size(2560,1440),new Size(1920,1200));
+      var rect=WallpaperLayout.Canvas(new Size(2560,1440),new Size(1920,1200));
       Check(rect.Width>=1920&&rect.Height>=1200&&rect.X<=0&&rect.Y==0,"fill geometry");
       using(var frameA=new Bitmap(800,450))
       using(var frameB=new Bitmap(800,450)){

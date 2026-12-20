@@ -69,17 +69,7 @@ namespace KOT {
       var borderColor=primary?palette.ApplyOutline:TabSelected||hover?palette.Accent:UiPalette.Map(Color.FromArgb(66,49,93));
       using(var border=new Pen(borderColor,primary?KotGeometry.EmphasisStroke(e.Graphics):KotGeometry.Stroke(e.Graphics,TabSelected)))
         e.Graphics.DrawPolygon(border,shape);
-      if(!UiPalette.Current.Classic&&(TabSelected||hover)){
-        int y=Height-3,cut=KotGeometry.Cut(e.Graphics,10),length=Math.Min(Width-2*cut,Width/3);
-        if(length>0){
-          using(var strip=new SolidBrush(UiPalette.Map(MainForm.Acid)))e.Graphics.FillRectangle(strip,cut,y,length,2);
-          if(TabSelected&&SystemInformation.IsMenuAnimationEnabled){
-            int tail=Math.Min(14,length),travel=Math.Max(1,length-tail+1);
-            int x=cut+(Environment.TickCount&Int32.MaxValue)/17%travel;
-            using(var glint=new SolidBrush(UiPalette.Map(Color.FromArgb(255,255,221))))e.Graphics.FillRectangle(glint,x,y,tail,2);
-          }
-        }
-      }
+      PaintIndicator(e.Graphics);
       var labelBounds=ClientRectangle;
       if(UiThemeArt.HasBadge(palette)&&Width>TextRenderer.MeasureText(Text,Font).Width+KotGeometry.Cut(e.Graphics,60)){
         UiThemeArt.Badge(e.Graphics,ClientRectangle,BackColor,palette);
@@ -88,6 +78,19 @@ namespace KOT {
       TextRenderer.DrawText(e.Graphics,Text,Font,labelBounds,Enabled?ForeColor:UiPalette.Map(MainForm.Muted),
         TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix);
       DrawKeyboardCue(this,e.Graphics);
+    }
+    protected virtual void PaintIndicator(Graphics g){
+      if(!UiPalette.Current.Classic&&(TabSelected||hover)){
+        int y=Height-3,cut=KotGeometry.Cut(g,10),length=Math.Min(Width-2*cut,Width/3);
+        if(length>0){
+          using(var strip=new SolidBrush(UiPalette.Map(MainForm.Acid)))g.FillRectangle(strip,cut,y,length,2);
+          if(TabSelected&&SystemInformation.IsMenuAnimationEnabled){
+            int tail=Math.Min(14,length),travel=Math.Max(1,length-tail+1);
+            int x=cut+(Environment.TickCount&Int32.MaxValue)/17%travel;
+            using(var glint=new SolidBrush(UiPalette.Map(Color.FromArgb(255,255,221))))g.FillRectangle(glint,x,y,tail,2);
+          }
+        }
+      }
     }
     protected override void OnMouseEnter(EventArgs e){hover=true;Invalidate();base.OnMouseEnter(e);}
     protected override void OnMouseLeave(EventArgs e){hover=false;down=false;Invalidate();base.OnMouseLeave(e);}
@@ -225,12 +228,64 @@ namespace KOT {
     protected override void OnGotFocus(EventArgs e){Invalidate();base.OnGotFocus(e);}
     protected override void OnLostFocus(EventArgs e){Invalidate();base.OnLostFocus(e);}
   }
+  internal sealed class KotNumberField:Panel {
+    readonly NumericUpDown input;
+    readonly Panel clip=new Panel{TabStop=false};
+    int StepWidth{get{return Math.Max(20,input.Font.Height+6);}}
+    internal KotNumberField(NumericUpDown number){
+      input=number;Dock=DockStyle.Fill;Margin=new Padding(3,3,3,3);
+      DoubleBuffered=true;TabStop=false;
+      clip.Controls.Add(input);Controls.Add(clip);
+      input.Enter+=(s,e)=>Invalidate();input.Leave+=(s,e)=>Invalidate();
+      input.FontChanged+=(s,e)=>Place();input.EnabledChanged+=(s,e)=>Invalidate();
+      input.SizeChanged+=(s,e)=>Place();
+      Place();
+    }
+    void Place(){
+      if(input==null||Width<=StepWidth+10)return;
+      // Keep the native numeric editor and clip only its Windows spinner.
+      int spinner=SystemInformation.VerticalScrollBarWidth;
+      foreach(Control part in input.Controls)if(!(part is TextBoxBase))spinner=part.Width;
+      clip.SetBounds(6,(Height-input.Height)/2,Width-StepWidth-10,input.Height);
+      input.Width=clip.Width+spinner;
+      Invalidate();
+    }
+    protected override void OnResize(EventArgs e){base.OnResize(e);Place();}
+    protected override void OnMouseDown(MouseEventArgs e){
+      base.OnMouseDown(e);
+      if(!input.Enabled||e.Button!=MouseButtons.Left)return;
+      input.Focus();
+      if(e.X<Width-StepWidth)return;
+      if(e.Y<Height/2)input.UpButton();else input.DownButton();
+    }
+    protected override void OnPaint(PaintEventArgs e){
+      var g=e.Graphics;KotGeometry.PaintSurround(this,g,InvokePaintBackground);
+      if(Width<=StepWidth||Height<8)return;
+      var palette=UiPalette.Current;
+      var edge=input.ContainsFocus?palette.Accent:palette.Edge;
+      var shape=KotGeometry.CutCorners(0,0,Width,Height,Math.Min(Height/4,StepWidth/3));
+      using(var fill=new SolidBrush(input.BackColor))g.FillPolygon(fill,shape);
+      using(var pen=new Pen(edge,KotGeometry.Stroke(g))){
+        g.DrawPolygon(pen,shape);
+        g.DrawLine(pen,Width-StepWidth,1,Width-StepWidth,Height-2);
+        pen.Color=input.Enabled?(input.ContainsFocus?palette.Accent:palette.Muted):palette.Edge;
+        int x=Width-StepWidth/2,mid=Height/2,r=StepWidth/7;
+        foreach(int dir in new[]{-1,1}){
+          int y=mid+dir*(Height/5);
+          g.DrawLines(pen,new[]{new Point(x-r,y-dir),new Point(x,y+dir*(r-1)),new Point(x+r,y-dir)});
+        }
+      }
+    }
+  }
+
   internal sealed class KotCoordinateField:Panel {
     readonly TextBox input;
     readonly string caption;
     bool hover;
     readonly Color normal=Color.FromArgb(26,20,45),disabled=Color.FromArgb(21,17,36);
-    internal KotCoordinateField(TextBox input,string caption){
+    readonly bool degrees;
+    internal KotCoordinateField(TextBox input,string caption,bool degrees=true){
+      this.degrees=degrees;
       this.input=input;this.caption=caption;
       Name=input.Name+"Field";Dock=DockStyle.Fill;Margin=new Padding(3,2,3,2);TabStop=false;
       input.AccessibleName=caption;
@@ -249,7 +304,7 @@ namespace KOT {
     void Place(){
       if(input==null)return;
       int pad=Inset;
-      int degree=Width>Unit*4?pad+Math.Max(9,Unit/2):0;
+      int degree=degrees&&Width>Unit*4?pad+Math.Max(9,Unit/2):0;
       input.SetBounds(pad,Math.Max(Header+2,(Height+Header-input.PreferredHeight)/2),Math.Max(1,Width-2*pad-degree),input.PreferredHeight);
       Invalidate();
     }
@@ -274,7 +329,7 @@ namespace KOT {
       using(var font=new Font(input.Font.FontFamily,Math.Max(8,Unit*.53f),FontStyle.Bold,GraphicsUnit.Pixel))
         TextRenderer.DrawText(g,caption.ToUpperInvariant(),font,new Rectangle(Inset,1,Math.Max(1,Width-2*Inset),Header),
           editing?UiPalette.Map(MainForm.Acid):UiPalette.Map(MainForm.Muted),TextFormatFlags.NoPadding|TextFormatFlags.EndEllipsis|TextFormatFlags.Left|TextFormatFlags.VerticalCenter);
-      if(Width>Unit*4)TextRenderer.DrawText(g,"°",input.Font,new Rectangle(input.Right,input.Top,Width-input.Right-Inset/2,input.Height),
+      if(degrees&&Width>Unit*4)TextRenderer.DrawText(g,"°",input.Font,new Rectangle(input.Right,input.Top,Width-input.Right-Inset/2,input.Height),
         editing?UiPalette.Map(MainForm.Acid):UiPalette.Map(MainForm.Muted),TextFormatFlags.NoPadding|TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
       if(editing)using(var glow=new SolidBrush(UiPalette.Map(MainForm.Acid)))g.FillRectangle(glow,Inset,Height-2,Math.Min(Unit*2,Math.Max(1,Width-Inset)),2);
     }

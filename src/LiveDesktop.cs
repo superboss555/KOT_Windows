@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
@@ -14,6 +15,8 @@ namespace KOT {
     System.Threading.Timer pump;
     DesktopLayer layer;
     string activePath;
+    LayerStyle activeStyle;
+    bool activeAmbient;
     Phase activePhase;
     public bool RendersRing {get;private set;}
     internal string Failure {get;private set;}
@@ -44,26 +47,18 @@ namespace KOT {
     internal static void LeaveDisplayDpiContext(IntPtr previous){
       if(previous!=IntPtr.Zero)SetThreadDpiAwarenessContext(previous);
     }
-    static List<Rectangle> MonitorBounds(){
-      var result=new List<Rectangle>();
-      EnumDisplayMonitors(IntPtr.Zero,IntPtr.Zero,(IntPtr monitor,IntPtr dc,ref Rect r,IntPtr data)=>{
-        if(r.Right>r.Left&&r.Bottom>r.Top)result.Add(Rectangle.FromLTRB(r.Left,r.Top,r.Right,r.Bottom));
-        return true;
-      },IntPtr.Zero);
-      if(result.Count==0)foreach(Screen s in Screen.AllScreens)result.Add(s.Bounds);
-      result.Sort((a,b)=>String.CompareOrdinal(a.ToString(),b.ToString()));
-      return result;
-    }
     internal static string DisplaySignature(){
       IntPtr dpi=EnterDisplayDpiContext();
-      try{return String.Join(";",MonitorBounds());}
+      try{return String.Join(";",WindowsLook.Displays());}
+      catch(COMException){return null;}
+      catch(System.IO.IOException){return null;}
       finally{LeaveDisplayDpiContext(dpi);}
     }
-    public bool Start(string file,Phase phase,bool show=true,bool drawRing=true){
+    public bool Start(string file,Phase phase,bool show=true,bool drawRing=true,LayerStyle style=null,bool ambient=true){
       if(disposed)throw new ObjectDisposedException("LiveDesktop");
-      var monitors=MonitorBounds();
+      var monitors=WindowsLook.Displays();
       string display=String.Join(";",monitors);
-      if(Active&&activePath==file&&activePhase==phase&&screensKey==display&&RendersRing==drawRing&&(pump!=null)==show)return true;
+      if(Active&&activeStyle==style&&activeAmbient==ambient&&activePath==file&&activePhase==phase&&screensKey==display&&RendersRing==drawRing&&(pump!=null)==show)return true;
       Stop();Failure=null;
       Interlocked.Exchange(ref scenePainted,0);Interlocked.Exchange(ref paintFault,0);
       layer=FindDesktopLayer(true);
@@ -73,12 +68,14 @@ namespace KOT {
         Rect bounds;
         if(!GetClientRect(host,out bounds)||bounds.Right<=0||bounds.Bottom<=0)throw new InvalidOperationException("Desktop layer has empty bounds.");
         
-        using(var art=WallpaperArt.Open(file,drawRing)){
-          foreach(Rectangle b in monitors){
+        foreach(var group in monitors.GroupBy(b=>WallpaperLayout.SourceFor(file,b.Size)))
+        using(var art=WallpaperArt.Open(group.Key,drawRing,style:style)){
+          foreach(var displayTarget in group){
+            Rectangle b=displayTarget.Bounds;
             var tl=new Point(b.Left,b.Top);
             if(!ScreenToClient(host,ref tl))throw new InvalidOperationException("Не найдено окно фона Explorer.");
             if(tl.X<0||tl.Y<0||tl.X+b.Width>bounds.Right+2||tl.Y+b.Height>bounds.Bottom+2)throw new InvalidOperationException("Область монитора выходит за окно фона.");
-            var surface=new WallpaperSurface(art,b.Size,host,tl,phase,drawRing,()=>{
+            var surface=new WallpaperSurface(art,displayTarget,style,host,tl,phase,drawRing,ambient,()=>{
               Interlocked.Increment(ref paintedFrames);Interlocked.Exchange(ref scenePainted,1);
             },ex=>{
               Failure="Не удалось отрисовать кадр живых обоев.";
@@ -88,7 +85,7 @@ namespace KOT {
             if(!layer.Attach(surface.Handle)||!layer.Contains(surface.Handle))throw new InvalidOperationException("Не удалось поместить слой за значками.");
           }
         }
-        screensKey=display;activePath=file;activePhase=phase;RendersRing=drawRing;
+        screensKey=display;activeStyle=style;activeAmbient=ambient;activePath=file;activePhase=phase;RendersRing=drawRing;
         if(!show)return surfaces.Count>0;
         foreach(var surface in surfaces)ShowWindow(surface.Handle,4);
         Diagnostics.Info("LIVE_LAYER",layer.Raised?"raised desktop":"classic desktop");
@@ -208,8 +205,6 @@ namespace KOT {
     [DllImport("user32.dll")]static extern bool ShowWindow(IntPtr h,int cmd);
     [DllImport("user32.dll")]static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint ms,out IntPtr result);
     [DllImport("user32.dll")]static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpi);
-    [DllImport("user32.dll")]static extern bool EnumDisplayMonitors(IntPtr dc,IntPtr clip,MonitorEnumProc callback,IntPtr data);
-    delegate bool MonitorEnumProc(IntPtr monitor,IntPtr dc,ref Rect rect,IntPtr data);
     delegate bool EnumWindowsProc(IntPtr h,IntPtr lp);
 
     sealed class WallpaperSurface:Control {
@@ -217,18 +212,18 @@ namespace KOT {
       readonly IntPtr desktopParent;
       readonly Point origin;
       readonly Phase phase;
-      readonly bool drawRing;
+      readonly bool drawRing,ambient;
       readonly Action painted;
       readonly Action<Exception> fault;
       double time;
 
-      public WallpaperSurface(WallpaperArt source,Size size,IntPtr parent,Point origin,Phase phase,bool drawRing,Action painted,Action<Exception> fault){
+      public WallpaperSurface(WallpaperArt source,DisplayTarget target,LayerStyle style,IntPtr parent,Point origin,Phase phase,bool drawRing,bool ambient,Action painted,Action<Exception> fault){
         this.painted=painted;this.fault=fault;
-        desktopParent=parent;this.origin=origin;this.phase=phase;this.drawRing=drawRing;
-        Bounds=new Rectangle(origin,size);
+        desktopParent=parent;this.origin=origin;this.phase=phase;this.drawRing=drawRing;this.ambient=ambient;
+        Bounds=new Rectangle(origin,target.Size);
         SetStyle(ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint|ControlStyles.UserPaint|ControlStyles.Opaque,true);
         SetStyle(ControlStyles.Selectable,false);TabStop=false;
-        frame=new WallpaperFrame(source,size,Color.Black);
+        frame=new WallpaperFrame(source,target.Size,Color.Black,target.Size,style,target);
       }
       public void Frame(double t){time=t;Invalidate();}
       protected override CreateParams CreateParams {
@@ -244,15 +239,10 @@ namespace KOT {
         base.WndProc(ref e);
       }
       protected override void OnPaint(PaintEventArgs e){
-        try{frame.Paint(e.Graphics,phase,time,drawRing,true);painted();}
+        try{frame.Paint(e.Graphics,phase,time,drawRing,true,ambient);painted();}
         catch(Exception ex){fault(ex);}
       }
       protected override void Dispose(bool disposing){if(disposing&&frame!=null)frame.Dispose();base.Dispose(disposing);}
-    }
-    internal static Rectangle Fill(Size art,Size view){
-      double scale=Math.Max(view.Width/(double)art.Width,view.Height/(double)art.Height);
-      int w=(int)Math.Ceiling(art.Width*scale),h=(int)Math.Ceiling(art.Height*scale);
-      return new Rectangle((view.Width-w)/2,(view.Height-h)/2,w,h);
     }
   }
 }

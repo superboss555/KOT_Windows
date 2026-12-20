@@ -8,8 +8,9 @@ namespace KOT {
   internal sealed class WallpaperWorker:IDisposable {
     sealed class Job {
       public string File,Folder;
+      public LayerStyle Style;
       public Phase Phase;
-      public bool Show,Ring,Exit;
+      public bool Show,Ring,Ambient,Exit;
       public long Order;
     }
     readonly object gate=new object();
@@ -27,14 +28,14 @@ namespace KOT {
     public long PaintedFrames {get{lock(gate)return desktop==null?0:desktop.PaintedFrames;}}
     public string ActivePath {get{lock(gate)return active==null?null:active.File;}}
     public bool RendersRing {get{lock(gate)return active!=null&&active.Ring;}}
-    public bool Start(string file,Phase phase,bool show=true,bool drawRing=true){
-      return Start(new Job{File=file,Phase=phase,Show=show,Ring=drawRing});
+    public bool Start(string file,Phase phase,bool show=true,bool drawRing=true,LayerStyle style=null,bool ambient=true){
+      return Start(new Job{File=file,Phase=phase,Show=show,Ring=drawRing,Style=style,Ambient=ambient});
     }
-    public bool StartConfigured(string folder,Phase phase){
-      return Start(new Job{Folder=folder,Phase=phase,Show=true,Ring=true});
+    public bool StartConfigured(string folder,Phase phase,LayerStyle style,bool ambient=true){
+      return Start(new Job{Folder=folder,Phase=phase,Show=true,Ring=true,Style=style,Ambient=ambient});
     }
     static bool Same(Job a,Job b){
-      return a!=null&&b!=null&&a.Phase==b.Phase&&a.Show==b.Show&&
+      return a!=null&&b!=null&&a.Phase==b.Phase&&a.Style==b.Style&&a.Show==b.Show&&a.Ambient==b.Ambient&&
         (a.Folder!=null||b.Folder!=null?a.Folder==b.Folder:a.File==b.File&&a.Ring==b.Ring);
     }
     bool Start(Job request){
@@ -136,7 +137,7 @@ namespace KOT {
         if(job.Folder!=null){job.File=null;Resolve(job);}
         if(job.File==null){desktop.Stop();if(job.Folder!=null)problem="Windows не вернула ожидаемую сцену для живых обоев.";}
         else{
-          ok=desktop.Start(job.File,job.Phase,job.Show,job.Ring);
+          ok=desktop.Start(job.File,job.Phase,job.Show,job.Ring,job.Style,job.Ambient);
           if(!ok)problem=desktop.Failure??"Не удалось показать живой слой рабочего стола.";
         }
       }catch(Exception ex){desktop.Stop();Diagnostics.Error("LIVE_WORKER",ex);problem="Не удалось запустить анимацию.";}
@@ -157,7 +158,7 @@ namespace KOT {
         active=null;
         if(desktop.Failure!=null)failure=desktop.Failure;
         desired=new Job{File=job.Folder==null?job.File:null,Folder=job.Folder,Phase=job.Phase,
-          Ring=job.Ring,Show=job.Show,Order=++nextOrder};
+          Ring=job.Ring,Show=job.Show,Style=job.Style,Ambient=job.Ambient,Order=++nextOrder};
         Schedule();
       }
     }

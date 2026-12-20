@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -43,6 +43,8 @@ namespace KOT {
           }
         }
         string candidate=Path.Combine(payload,Updates.ApplicationName);
+        if(Updates.IsBridge&&!File.Exists(candidate))
+          throw new IOException("Программа перехода не может установить саму себя.");
         if(!File.Exists(candidate))candidate=Updates.Destination(root,Updates.ApplicationName);
         if(FileVersionInfo.GetVersionInfo(candidate).FileVersion!=offer.Manifest.version+".0")
           throw new IOException("Версия файла KOT Windows.exe не совпадает с версией релиза.");
@@ -121,7 +123,7 @@ namespace KOT {
             string plan=Path.Combine(stage,Plan);Updates.SafeEntry(plan);
             if(new FileInfo(plan).Length>1024*1024)throw new IOException("Список обновления слишком большой.");
             var manifest=Updates.Json().Deserialize<UpdateManifest>(File.ReadAllText(plan));
-            if(manifest==null||!Updates.IsNewer(manifest.version,ReleaseInfo.Version))
+            if(manifest==null||!Updates.CanInstall(manifest.version,ReleaseInfo.Version,Updates.IsBridge))
               throw new IOException("Версия обновления больше не подходит.");
             Swap(root,Path.Combine(stage,Payload),Path.Combine(stage,Backup),manifest);
             completed=true;

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Collections.Generic;
 using System.Globalization;
@@ -10,8 +10,8 @@ namespace KOT {
   sealed partial class MainForm:Form {
     internal static readonly Color Bg=Color.FromArgb(15,13,27), Panel=Color.FromArgb(26,21,43), Ink=Color.FromArgb(246,241,255),
       Muted=Color.FromArgb(182,167,214), Violet=Color.FromArgb(180,137,255), Acid=Color.FromArgb(241,249,135);
-    static readonly string[] ModeNames={"Базовая","Статическая","Динамическая"};
-    static readonly string[] ModeInfo={"Исходный вид","Один вид","Смена по солнцу"};
+    static readonly string[] ModeNames={"Исходный вид","Одна сцена","По солнцу"};
+    static readonly string[] ModeInfo={"Вернуть оформление Windows","Выбрать один шаблон","Менять сцену по положению солнца"};
 
     readonly Func<DateTimeOffset> clock;
     readonly Session session;
@@ -20,10 +20,18 @@ namespace KOT {
     readonly LocationPicker location;
     readonly Label modeHint, status;
     readonly Button apply;
-    readonly CheckBox startup=new KotCheckBox(),motion=new KotCheckBox();
+    readonly ModeTile layers=new ModeTile("Конструктор обоев","Настроить персонажа, кольцо, подпись и эффекты обоев.");
+    LayerEditor layerEditor;
+    DisplayTarget primary;
+    System.Collections.Generic.HashSet<string> displayIds;
+    readonly CheckBox startup=new KotCheckBox();
     readonly ModeTile[] modes=new ModeTile[3];
-    readonly PhaseTile[] phases=new PhaseTile[4];
-    readonly ViewCard current=new ViewCard("СЕЙЧАС",Muted),draft=new ViewCard("ПОСЛЕ ПРИМЕНЕНИЯ",Acid);
+    readonly Control[] phases=new Control[4];
+    readonly KotDropDown[] pickers=new KotDropDown[5];
+    readonly Panel presetPanel=new Panel{Dock=DockStyle.Fill,Margin=Padding.Empty,BackColor=Color.Transparent};
+    ScenePreset previewScene;
+    bool fillingScenes,missingScene;
+    readonly ViewCard current=new ViewCard("Сейчас",Muted),draft=new ViewCard("После применения",Acid);
     readonly NotifyIcon tray;
     readonly Icon shellIcon;
     readonly Timer timer=new Timer(),previewTimer=new Timer();
@@ -70,12 +78,14 @@ namespace KOT {
     readonly Panel viewport=new Panel{Dock=DockStyle.Fill,Name="SettingsScroll"};
     readonly KotScrollBar vertical=new KotScrollBar{Name="SettingsVertical",Visible=false,TabStop=false};
     readonly TableLayoutPanel dashboard=new TableLayoutPanel{ColumnCount=1,RowCount=8,Margin=new Padding(0),Name="SettingsLayout"};
-    readonly TableLayoutPanel modeStrip=Columns(3),compare=Columns(2),phaseStrip=Columns(4),command=Columns(3);
+    readonly TableLayoutPanel modeStrip=Columns(3),compare=Columns(2),phaseStrip=Columns(4),command=Columns(2);
 
     readonly Dictionary<Control,Font> baseFonts=new Dictionary<Control,Font>();
     readonly List<Font> scaledFonts=new List<Font>();
     int testDpi,layoutDpi,layoutWidth,layoutHeight;
-    bool arranging,layoutReady,layoutSolar;
+    bool arranging,layoutReady;
+    Mode layoutMode;
+    bool showModeHint,showLocationHint;
     string windowScreen;
 
 
@@ -134,7 +144,7 @@ namespace KOT {
       for(int i=0;i<3;i++){
         Mode m=(Mode)i;
         modes[i]=new ModeTile(ModeNames[i],ModeInfo[i]);modes[i].Name="Mode"+m;
-        modes[i].Click+=(s,e)=>{selectedMode=m;UpdatePreview(true);};
+        modes[i].Click+=(s,e)=>{selectedMode=m;previewSlot=-1;UpdatePreview(true);};
         modeStrip.Controls.Add(modes[i],i,0);
       }
       root.Controls.Add(modeStrip,0,1);
@@ -142,26 +152,41 @@ namespace KOT {
 
       compare.Name="SettingsPreviews";current.Name="CurrentPreview";draft.Name="TargetPreview";
       compare.Controls.Add(current,0,0);compare.Controls.Add(draft,1,0);root.Controls.Add(compare,0,3);
-      for(int i=0;i<4;i++){
-        Phase p=(Phase)i;
-        phases[i]=new PhaseTile(p,Looks.ImagePath(app,p));phases[i].Name="Phase"+p;
-        phases[i].Click+=(s,e)=>{if(selectedMode==Mode.Static){fixedLook=p;UpdatePreview(false);}};
-        phaseStrip.Controls.Add(phases[i],i,0);
+      root.Controls.Add(presetPanel,0,4);
+      presetPanel.Controls.Add(phaseStrip);
+      for(int i=0;i<pickers.Length;i++){
+        bool single=i==4;
+        string title=single?"Шаблон":Looks.Names[i];
+        var picker=pickers[i]=ScenePicker(single?"SinglePreset":"SolarPreset"+(Phase)i,title);
+        picker.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;
+        var cell=Columns(1);
+        cell.BackColor=Color.Transparent;
+        cell.RowCount=2;cell.RowStyles[0].SizeType=SizeType.Absolute;
+        cell.RowStyles.Add(new RowStyle(SizeType.Percent,63));
+        cell.Controls.Add(LabelFor(title,Acid),0,0);cell.Controls.Add(picker,0,1);
+        if(single)presetPanel.Controls.Add(cell);
+        else{phases[i]=cell;phaseStrip.Controls.Add(cell,i,0);}
+        int index=i;
+        picker.SelectedIndexChanged+=(s,e)=>{
+          if(fillingScenes)return;
+          previewSlot=single?-1:index;UpdatePreview(true);
+        };
+        picker.SelectionChangeCommitted+=(s,e)=>{
+          if(!single){previewSlot=index;UpdatePreview(false);}
+        };
       }
-      root.Controls.Add(phaseStrip,0,4);
+      FillScenes(session.Config.Scenes);
       location=new LocationPicker(latitude,longitude,session.Config);
       root.Controls.Add(location,0,5);
 
       startup.Name="StartWithWindows";startup.Dock=DockStyle.Fill;startup.Text="Запускать вместе с Windows";startup.Checked=WindowsLook.StartsWithWindows;startup.ForeColor=Muted;
       startup.CheckedChanged+=(s,e)=>{if(busy)return;try{WindowsLook.SetStartup(startup.Checked,Application.ExecutablePath);}catch(Exception ex){busy=true;startup.Checked=!startup.Checked;busy=false;ReportIssue("AUTOSTART","Не удалось сохранить автозапуск",ex.Message,"Проверь права на настройки текущего пользователя и повтори.",ex);}};
       command.Controls.Add(startup,0,0);
-      motion.Name="LiveWallpaper";motion.Dock=DockStyle.Fill;motion.Text="Живые обои";motion.Checked=!session.Config.ReduceMotion;motion.ForeColor=Muted;
-      var motionHelp=new ToolTip();
-      const string motionHint="После применения на рабочем столе двигаются неоновые кольца и световые эффекты. Перезапуск и выход: правый клик по значку KOT рядом с часами.";
-      motion.AccessibleDescription=motionHint;motionHelp.SetToolTip(motion,motionHint);
-      Disposed+=(s,e)=>motionHelp.Dispose();
-      motion.CheckedChanged+=(s,e)=>UpdatePreview(true);command.Controls.Add(motion,1,0);
-      apply=ActionButton("Применить",Acid,Bg);apply.Name="ApplyLook";apply.Click+=(s,e)=>Apply();command.Controls.Add(apply,2,0);root.Controls.Add(command,0,6);
+      layers.Name="EditLayers";layers.Click+=(s,e)=>EditLayers();layers.Dock=DockStyle.None;layers.Anchor=AnchorStyles.Left;
+      modeStrip.ColumnCount=5;modeStrip.Controls.Add(layers,3,0);
+      modeStrip.Controls.Add(libraryButton,4,0);
+      libraryButton.Click+=(s,e)=>OpenLibrary(previewScene);
+      apply=ActionButton("Применить",Acid,Bg);apply.Name="ApplyLook";apply.Click+=(s,e)=>Apply();command.Controls.Add(apply,1,0);root.Controls.Add(command,0,6);
       status=LabelFor("",Muted);status.Name="LookStatus";status.AutoEllipsis=true;root.Controls.Add(status,0,7);
 
       var menu=new ContextMenuStrip{Renderer=new KotMenuRenderer()};
@@ -188,53 +213,71 @@ namespace KOT {
       updatesTab.Click+=(s,e)=>ShowUpdates(true);
       tray.BalloonTipClicked+=(s,e)=>{if(lastProblem!=null&&status.ForeColor==UiPalette.Map(Color.FromArgb(255,130,176)))lastProblem();else if(updatesTab.Text.EndsWith("•",StringComparison.Ordinal)){OpenWindow();ShowUpdates(true);}};
       ShowUpdates(false);
-      location.Changed+=()=>UpdatePreview(true);
+      location.Changed+=()=>{previewSlot=-1;UpdatePreview(true);};
+      if(!testPreview)RefreshMonitorWallpapers();
       RefreshCurrent();
       Notice(CurrentStatus(),false);
       if(!testPreview){
         timer.Interval=5000;timer.Tick+=(s,e)=>{RefreshMonitorWallpapers();Tick();lockScreen.Poll();CheckLockScreen();SyncLive();CheckLive();Diagnostics.Maintain();if(Visible&&WindowState!=FormWindowState.Minimized)RefreshCurrent();};timer.Start();
         previewTimer.Interval=30;previewTimer.Tick+=(s,e)=>{
           if(!movingWindow&&Visible&&WindowState!=FormWindowState.Minimized){
-            if(pageIndex==0){current.Frame();draft.Frame();}AnimateTitle();
-            if(pageIndex==0&&Form.ActiveForm==this&&SystemInformation.IsMenuAnimationEnabled)
+            if(pageIndex==0){current.Frame();draft.Frame();}else if(pageIndex==4)libraryPreview.Frame();AnimateTitle();
+            if(pageIndex==0&&Form.ActiveForm==this&&SystemInformation.IsMenuAnimationEnabled){
               foreach(var mode in modes)mode.AnimateHover();
+              layers.AnimateHover();libraryButton.AnimateHover();
+            }
           }
         };previewTimer.Start();
         Activated+=(s,e)=>BeginInvoke(new Action(()=>{if(Visible&&!IsDisposed&&WindowState!=FormWindowState.Minimized)RefreshCurrent();}));
       }
       Shown+=(s,e)=>{
-        if(!testPreview){RefreshMonitorWallpapers();session.ObserveCurrentWallpaper(currentView.Path,clock());if(session.Config.Mode==Mode.Static)lockScreen.ObserveStaticStartup(app,currentView.Path);SetShellDecor(true);Tick();SyncLive();Notice(CurrentStatus(),false);}
+        if(!testPreview){session.ObserveCurrentWallpaper(currentView.Path,clock());if(session.Config.Mode==Mode.Static)lockScreen.ObserveStaticStartup(app,currentView.Path,session.Config.Layers.Lock);SetShellDecor(true);Tick();SyncLive();Notice(CurrentStatus(),false);}
       };
       RememberFonts(this);
       RememberUiColors(this);
       SetUiPalette(UiPalette.Read(themePath),false);
       layoutReady=true;
       viewport.Resize+=(s,e)=>LayoutDashboard();
-      Shown+=(s,e)=>{if(!testPreview&&WindowState==FormWindowState.Normal)FitWindow(Screen.FromControl(this),false);LayoutDashboard();};
+      Load+=(s,e)=>{if(!testPreview&&WindowState==FormWindowState.Normal)FitWindow(Screen.FromControl(this),false);LayoutDashboard();};
       LayoutDashboard();
       FormClosing+=(s,e)=>{
         if(!exiting&&e.CloseReason==CloseReason.UserClosing&&!testPreview){e.Cancel=true;Hide();return;}
         timer.Stop();previewTimer.Stop();desktop.Stop();tray.Visible=false;
       };
-      Disposed+=(s,e)=>{inputMode.Dispose();timer.Dispose();previewTimer.Dispose();desktop.Dispose();lockScreen.Dispose();if(explorerFocus!=null)explorerFocus.Dispose();if(startSkin!=null)startSkin.Dispose();if(shellDecor!=null)shellDecor.Dispose();if(taskbarSkin!=null)taskbarSkin.Dispose();tray.Dispose();shellIcon.Dispose();foreach(var f in scaledFonts)f.Dispose();};
+      Disposed+=(s,e)=>{ClearThumbnails();inputMode.Dispose();timer.Dispose();previewTimer.Dispose();desktop.Dispose();lockScreen.Dispose();if(explorerFocus!=null)explorerFocus.Dispose();if(startSkin!=null)startSkin.Dispose();if(shellDecor!=null)shellDecor.Dispose();if(taskbarSkin!=null)taskbarSkin.Dispose();tray.Dispose();shellIcon.Dispose();foreach(var f in scaledFonts)f.Dispose();};
+    }
+
+    protected override void SetVisibleCore(bool value){
+      if(!value||Visible||WindowState==FormWindowState.Minimized||Opacity==0){
+        base.SetVisibleCore(value);return;
+      }
+      // Paint the entire child window tree before exposing the first frame.
+      double opacity=Opacity;
+      Opacity=0;
+      try{
+        base.SetVisibleCore(true);
+        Refresh();
+      }finally{if(!IsDisposed)Opacity=opacity;}
     }
 
     void ShowUpdates(bool show){ShowPage(show?2:0);}
     void ShowPage(int index){
       pageIndex=index;
-      var next=index==0?(Control)viewport:index==1?themePage:(Control)updatePage;
+      var next=index==4?(Control)library:index==3?(Control)layerEditor:index==0?viewport:index==1?themePage:(Control)updatePage;
       // Reveal the next page before removing the previous one, with no empty background in between.
       next.BringToFront();
       next.Show();
       if(index==0)LayoutDashboard();
       foreach(Control page in pages.Controls)if(page!=next)page.Hide();
+      if(index!=4&&library!=null){library.Dispose();library=null;libraryList=null;libraryPreview=null;}
+      if(index!=3&&layerEditor!=null){layerEditor.Dispose();layerEditor=null;}
       if(index==2)updatesTab.Text="Обновления";
       StyleNavigation();
     }
     void StyleNavigation(){
       var tabs=new[]{appearanceTab,themesTab,updatesTab};
       for(int i=0;i<tabs.Length;i++){
-        var tab=(KotButton)tabs[i];bool active=i==pageIndex;
+        var tab=(KotButton)tabs[i];bool active=i==(pageIndex>=3?0:pageIndex);
         tab.BackColor=UiPalette.Map(active?Color.FromArgb(57,37,86):Panel);
         tab.ForeColor=UiPalette.Map(active?Ink:Muted);
         tab.TabSelected=active;tab.Invalidate();
@@ -266,8 +309,8 @@ namespace KOT {
             viewport.BackColor=themePage.BackColor=updatePage.BackColor=Color.Transparent;
           if(UiThemeArt.HasBadge(palette))brand.ForeColor=palette.Background;
           if(palette.Key=="nightcity"){
-            dashboard.BackColor=compare.BackColor=modeHint.BackColor=status.BackColor=command.BackColor=
-              phaseStrip.BackColor=startup.BackColor=motion.BackColor=Color.Transparent;
+            dashboard.BackColor=compare.BackColor=modeStrip.BackColor=modeHint.BackColor=status.BackColor=command.BackColor=
+              phaseStrip.BackColor=startup.BackColor=Color.Transparent;
             location.ShowBackdrop();
           }
         }
@@ -277,9 +320,34 @@ namespace KOT {
         Invalidate(true);
       }finally{ResumeLayout(false);}
     }
-    internal void SelectPreview(Phase p){selectedMode=Mode.Static;fixedLook=p;UpdatePreview(true);}
+    void FillScenes(ScenePlan plan){
+      var choices=session.Choices();
+      fillingScenes=true;missingScene=choices.Length<4;
+      try{
+        for(int i=0;i<pickers.Length;i++){
+          var picker=pickers[i];
+          var name=plan==null?null:i==4?plan.Single:plan.Solar[i];
+          var slot=i==4?fixedLook:(Phase)i;
+          var scene=session.Resolve(name,slot);
+          picker.Items.Clear();picker.Items.AddRange(choices);picker.SelectedItem=scene;
+          if(scene==null||scene.Name!=(name??Looks.Pictures[(int)slot]))missingScene=true;
+        }
+      }finally{fillingScenes=false;}
+    }
+    ScenePlan DraftPlan(){
+      var plan=new ScenePlan();
+      for(int i=0;i<pickers.Length;i++){
+        var scene=pickers[i].SelectedItem as ScenePreset;
+        if(scene==null)continue;
+        if(i==4)plan.Single=scene.Name;else plan.Solar[i]=scene.Name;
+      }
+      return plan;
+    }
+    internal void SelectPreview(Phase p){
+      selectedMode=Mode.Static;pickers[4].SelectedItem=session.Resolve(null,p);UpdatePreview(true);
+    }
     internal void SelectSolarPreview(double lat,double lon){
-      selectedMode=Mode.Dynamic;location.Choose(LocationSource.Coordinates);
+      previewSlot=-1;selectedMode=Mode.Dynamic;location.Choose(LocationSource.Coordinates);
       latitude.Text=lat.ToString(CultureInfo.InvariantCulture);
       longitude.Text=lon.ToString(CultureInfo.InvariantCulture);
       UpdatePreview(true);
@@ -347,15 +415,14 @@ namespace KOT {
         for(int i=0;i<rows;i++)panel.RowStyles.Add(new RowStyle(SizeType.Percent,100f/rows));
       }finally{panel.ResumeLayout(false);}
     }
-    static void FixedColumn(TableLayoutPanel panel,int column,int width){
-      panel.ColumnStyles[column].SizeType=SizeType.Absolute;
-      panel.ColumnStyles[column].Width=width;
-    }
     static int[] Positions(int length){var result=new int[length];for(int i=0;i<length;i++)result[i]=i;return result;}
-    static int[] LayoutRows(int w,int height,bool solar,int dpi){
+    int[] LayoutRows(int w,int height,bool solar,int dpi){
       bool compact=w<690,tiny=w<440;
-      int[] rows={0,tiny?160:63,compact?46:30,0,compact?144:92,solar?111:0,
-        tiny?122:compact?82:46,compact?42:32};
+      int[] rows={0,tiny?230:w<960?92:46,compact?44:36,0,0,solar?(w>=850?92:120):0,
+        compact?92:46,compact?42:32};
+      if(!showModeHint)rows[2]=12;
+      if(solar&&!showLocationHint)rows[5]=w>=850?68:104;
+      rows[4]=selectedMode==Mode.Base?0:solar&&w<900?132:66;
       for(int i=0;i<rows.Length;i++)rows[i]=Px(rows[i],dpi);
       // Size the previews after reserving the actual height of the controls and padding.
       rows[3]=Math.Max(Px(compact?360:180,dpi),
@@ -382,8 +449,11 @@ namespace KOT {
       if(!layoutReady||arranging||viewport.Width<=0||viewport.Height<=0)return;
       int dpi=SettingDpi();
       bool solar=selectedMode==Mode.Dynamic;
-      if(dpi==layoutDpi&&layoutWidth==viewport.Width&&layoutHeight==viewport.Height&&layoutSolar==solar)return;
-      layoutSolar=solar;
+      bool hint=modeHint.Text.Length>0,locationHint=solar&&location.HasHint;
+      if(dpi==layoutDpi&&layoutWidth==viewport.Width&&layoutHeight==viewport.Height&&layoutMode==selectedMode&&
+        showModeHint==hint&&showLocationHint==locationHint)return;
+      showModeHint=hint;showLocationHint=locationHint;
+      layoutMode=selectedMode;
       arranging=true;dashboard.SuspendLayout();
       int previousScroll=vertical.Value;
       try{
@@ -404,23 +474,26 @@ namespace KOT {
         int[] heights=LayoutRows(w,layoutHeight,solar,dpi);
         dashboard.Padding=new Padding(Px(w<420?10:22,dpi),Px(14,dpi),Px(w<420?10:22,dpi),Px(10,dpi));
         for(int i=0;i<heights.Length;i++)dashboard.RowStyles[i].Height=heights[i];
-        Arrange(modeStrip,modes,tiny?new[]{100f}:new[]{33.34f,33.33f,33.33f},Positions(3),null,tiny?3:1);
+        var choices=new Control[]{modes[0],modes[1],modes[2],layers,libraryButton};
+        if(tiny)Arrange(modeStrip,choices,new[]{100f},new[]{2,3,4,0,1},null,5);
+        else if(w<960)Arrange(modeStrip,choices,new[]{17f,16f,17f,17f,16f,17f},new[]{6,8,10,0,3},new[]{2,2,2,3,3},2);
+        else Arrange(modeStrip,choices,new[]{20f,20f,20f,20f,20f},Positions(5),null,1);
         Arrange(compare,new Control[]{current,draft},compact?new[]{100f}:new[]{50f,50f},Positions(2),null,compact?2:1);
-        Arrange(phaseStrip,phases,compact?new[]{50f,50f}:new[]{25f,25f,25f,25f},Positions(4),null,compact?2:1);
+        Arrange(phaseStrip,phases,w<900?new[]{50f,50f}:new[]{25f,25f,25f,25f},Positions(4),null,w<900?2:1);
+        foreach(var picker in pickers){
+          ((TableLayoutPanel)picker.Parent).RowStyles[0].Height=Px(22,dpi);
+          picker.ItemHeight=Px(28,dpi);picker.DropDownWidth=Px(400,dpi);
+        }
         location.ScaleLayout(dpi);
 
-        var commands=new Control[]{startup,motion,apply};
-        if(tiny)Arrange(command,commands,new[]{100f},Positions(3),null,3);
-        else if(compact){
-          Arrange(command,commands,new[]{50f,50f},new[]{0,1,2},new[]{1,1,2},2);
-          FixedColumn(command,0,Px(233,dpi));
-        }else{
-          Arrange(command,commands,new[]{25f,25f,25f,25f},new[]{0,1,3},null,1);
-          FixedColumn(command,0,Px(233,dpi));FixedColumn(command,1,Px(132,dpi));
-          FixedColumn(command,3,Px(267,dpi));
-        }
-        apply.Anchor=tiny?AnchorStyles.Left:AnchorStyles.Right;
-        apply.Size=new Size(Math.Min(Px(261,dpi),Math.Max(Px(150,dpi),width-dashboard.Padding.Horizontal-Px(8,dpi))),Px(36,dpi));
+        var buttonMargin=new Padding(Px(3,dpi));
+        foreach(var tile in modes)tile.Margin=buttonMargin;
+        libraryButton.Margin=layers.Margin=apply.Margin=buttonMargin;
+        var commands=new Control[]{startup,apply};
+        if(compact)Arrange(command,commands,new[]{100f},Positions(2),null,2);
+        else Arrange(command,commands,w<960?new[]{50f,50f}:new[]{80f,20f},Positions(2),null,1);
+        layers.Dock=DockStyle.Fill;
+        apply.Dock=DockStyle.Fill;
         int total=LayoutHeight(heights,dpi);
         bool needsScroll=total>layoutHeight;
         vertical.Visible=needsScroll;
@@ -568,9 +641,10 @@ namespace KOT {
     void RefreshCurrent(){
       try{currentView=WindowsLook.ReadDesktop();}
       catch(Exception ex){Diagnostics.Error("DESKTOP_READ",ex);currentView=new WallpaperView{Background=Panel,Note="Windows не вернула данные об обоях."};}
-      if(desktop.Active&&desktop.RendersRing)currentView.Path=desktop.ActivePath;
-      current.Present(currentView,"Основной монитор",false);
-      current.Animate(desktop.Active?session.Applied??session.Current(clock()):(Phase?)null,desktop.RendersRing);
+      bool live=desktop.Active&&desktop.RendersRing;
+      if(live)currentView.Path=desktop.ActivePath;
+      current.Present(currentView,"Основной монитор",live?Screen.PrimaryScreen.Bounds.Size:Size.Empty,live?session.Config.Layers.Desktop:null,live?primary:null);
+      current.Animate(desktop.Active?session.Applied??session.Current(clock()):(Phase?)null,desktop.RendersRing,null,!session.Config.ReduceMotion);
       UpdatePreview(false);
     }
     void UpdatePreview(bool userChanged){
@@ -578,34 +652,51 @@ namespace KOT {
       double lat,lon;bool known=location.Read(out lat,out lon);
       bool solar=selectedMode==Mode.Dynamic;
       location.Visible=solar;
-      if(layoutSolar!=solar)LayoutDashboard();
-      Phase? next=selectedMode==Mode.Static?(Phase?)fixedLook:solar&&known?
-        (Phase?)Sun.At(clock(),lat,lon):null;
-      for(int i=0;i<phases.Length;i++)phases[i].Mark(next.HasValue&&i==(int)next.Value,selectedMode==Mode.Static);
-      apply.Enabled=true;
-      motion.Enabled=selectedMode!=Mode.Base;
-      draft.Animate(motion.Enabled&&motion.Checked?next:null,true,next);
+      presetPanel.Visible=selectedMode!=Mode.Base;
+      phaseStrip.Visible=solar;pickers[4].Parent.Visible=selectedMode==Mode.Static;
+      var single=pickers[4].SelectedItem as ScenePreset;
+      if(single!=null)fixedLook=single.Picture;
+      int nowSlot=solar&&known?(int)Sun.At(clock(),lat,lon):4;
+      int slot=solar&&previewSlot>=0?previewSlot:nowSlot;
+      draft.Heading=slot!=nowSlot?"Предпросмотр • "+Looks.Names[slot]:"После применения";
+      previewScene=pickers[slot].SelectedItem as ScenePreset;
+      if(previewScene!=null&&!session.Available(previewScene.Picture,previewScene.Layers.Desktop)){
+        FillScenes(DraftPlan());
+        previewScene=pickers[slot].SelectedItem as ScenePreset;
+      }
+      bool available=previewScene!=null;
+      apply.Enabled=selectedMode==Mode.Base||available;
+      libraryButton.Enabled=layers.Enabled=available;
+      Phase? next=available&&(selectedMode==Mode.Static||solar&&(known||previewSlot>=0))?(Phase?)previewScene.Picture:null;
+      draft.Animate(next,true,next,available&&!previewScene.ReduceMotion);
       if(selectedMode==Mode.Base){
         try{
           var original=session.OriginalPreview();
-          draft.Present(original??currentView,original==null?"Без изменений":"Исходный вид",true);
-          modeHint.Text=original==null?"Оформление Windows останется прежним.":"KOT вернёт обои и цвета, сохранённые до первого применения.";
-        }catch(Exception ex){Diagnostics.Error("BACKUP_READ",ex);draft.Present(null,"Снимок недоступен",true);modeHint.Text="Не удалось прочитать сохранённый исходный вид.";apply.Enabled=false;}
+          draft.Present(original??currentView,original==null?"Без изменений":"Исходный вид");
+          modeHint.Text=original==null?"":"Вернутся обои и цвета, сохранённые до первого применения.";
+        }catch(Exception ex){Diagnostics.Error("BACKUP_READ",ex);draft.Present(null,"Снимок недоступен");modeHint.Text="Не удалось прочитать сохранённый исходный вид.";apply.Enabled=false;}
       }else if(next.HasValue){
         Phase p=next.Value;
-        string note=solar?location.PreviewNote:null;
-        draft.Present(new WallpaperView{Path=Looks.ImagePath(app,p),Background=Panel,Light=ShellStyleEnabled?(bool?)Looks.Light(p):null,Note=note},Looks.Names[(int)p],true);
-        modeHint.Text=solar?"Местоположение задано. Нажми «Включить режим по солнцу».":"Выбери время суток. Предпросмотр не меняет рабочий стол.";
+        string note=solar&&known?(slot!=nowSlot?"Сейчас по солнцу · "+Looks.Names[nowSlot]:location.PreviewNote):null;
+        draft.Present(new WallpaperView{Path=Looks.ImagePath(app,p),Background=Panel,Light=ShellStyleEnabled?(bool?)Looks.Light(p):null,Note=note},Looks.PictureLabel(previewScene.Name),Screen.PrimaryScreen.Bounds.Size,previewScene.Layers.Desktop,primary);
+        modeHint.Text=missingScene?"Недоступные шаблоны заменены резервными.":solar&&!known?location.NeedLocation:"";
+      }else if(!available){
+        draft.Present(null,"Картинки недоступны");
+        modeHint.Text="Восстановите файлы в папке assets и перезапустите KOT. Текущие обои сохранены.";
       }else{
-        draft.Present(null,"Местоположение не задано",true);
+        draft.Present(null,"Местоположение не задано");
         modeHint.Text=location.NeedLocation;
       }
+      LayoutDashboard();
       var config=session.Config;
-      string key=selectedMode+"|"+fixedLook+"|"+(solar?LocationKey(known,lat,lon,location.Snapshot()):"")+"|"+motion.Checked;
-      string saved=config.Mode+"|"+config.Fixed+"|"+(config.Mode==Mode.Dynamic?LocationKey(config.HasLocation,config.Latitude,config.Longitude,config.Location):"")+"|"+(!config.ReduceMotion);
-      if(selectedMode==Mode.Base)apply.Text=session.HasBackup?"Вернуть исходное оформление":"Оставить как есть";
-      else apply.Text=solar?(known?"Включить режим по солнцу":"Задать местоположение"):"Применить оформление";
-      if(userChanged || (activePreviewKey!=key && key!=saved))Notice(key==saved?CurrentStatus():"Предпросмотр • изменения ещё не применены.",false);
+      var plan=DraftPlan();
+      var savedPlan=config.Scenes??new ScenePlan();
+      string key=selectedMode+"|"+(solar?ScenePlan.Key(LocationKey(known,lat,lon,location.Snapshot()),ScenePlan.Key(plan.Solar)):plan.Single);
+      string saved=config.Mode+"|"+(config.Mode==Mode.Dynamic?ScenePlan.Key(LocationKey(config.HasLocation,config.Latitude,config.Longitude,config.Location),
+        ScenePlan.Key(Array.ConvertAll(new[]{0,1,2,3},i=>savedPlan.Solar[i]??Looks.Pictures[i]))):savedPlan.Single??Looks.Pictures[(int)config.Fixed]);
+      if(selectedMode==Mode.Base)apply.Text=session.HasBackup?"Вернуть исходный вид":"Оставить как есть";
+      else apply.Text=solar&&!known?"Указать место":"Применить";
+      if(userChanged || (activePreviewKey!=key && key!=saved))Notice(key==saved?CurrentStatus():"Изменения не применены.",false);
       activePreviewKey=key;
     }
     void SetShellDecor(bool resume){
@@ -650,47 +741,83 @@ namespace KOT {
     internal long DesktopPaintedFrames {get{return desktop.PaintedFrames;}}
     internal void TickCurrentLook(){Tick();}
 
+    protected override bool ProcessCmdKey(ref Message msg,Keys keyData){
+      if(pageIndex==3&&keyData==Keys.Escape&&!layerEditor.HasOpenSelector){layerEditor.CancelEdit();return true;}
+      if(pageIndex==4&&keyData==Keys.Escape&&!libraryList.DroppedDown){ShowPage(0);libraryButton.Focus();return true;}
+      return base.ProcessCmdKey(ref msg,keyData);
+    }
+    void EditLayers(ScenePreset fromLibrary=null){
+      bool returnToLibrary=pageIndex==4;
+      var source=fromLibrary??previewScene;
+      if(source==null)return;
+      var original=session.Custom(fromLibrary)?fromLibrary:null;
+      try{
+        layerEditor=new LayerEditor(app,source.Picture,!source.ReduceMotion,source.Layers,WindowsLook.Displays());
+        if(original!=null)layerEditor.PresetName.Text=original.Name;
+        layerEditor.Finished+=commit=>{
+          string name=layerEditor.PresetName.Text.Trim();
+          if(commit){
+            try{source=session.SaveScene(name,layerEditor.FixedScene,layerEditor.Draft,layerEditor.Ambient,original);}
+            catch(Exception ex){layerEditor.SaveError(ex.Message);return;}
+            RefreshScenes(original,source);
+          }
+          if(returnToLibrary){OpenLibrary(source);return;}
+          ShowPage(0);
+          if(commit)Notice("Шаблон «"+name+"» сохранён.",false);
+          else layers.Focus();
+        };
+        pages.Controls.Add(layerEditor);ShowPage(3);
+      }catch(Exception ex){ReportIssue("LAYER_EDITOR","Не удалось открыть слои",ex.Message,"Проверь файлы выбранной сцены.",ex);}
+    }
     void Apply(){
       if(activeCover!=null&&activeCover.IsCovering)return;
+      var mode=selectedMode;var phase=fixedLook;
       double lat,lon;bool known=location.Read(out lat,out lon);
-      if(selectedMode==Mode.Dynamic&&!known){
+      if(mode==Mode.Dynamic&&!known){
         ReportIssue("LOCATION_INPUT","Проверь местоположение",location.NeedLocation,
           "Укажи широту и долготу или выбери город либо часовой пояс.",null);
         location.FocusEntry();
         return;
       }
       var saved=session.Config;
-      if(selectedMode!=Mode.Dynamic){known=saved.HasLocation;lat=saved.Latitude;lon=saved.Longitude;}
-      bool changesDesktop=selectedMode!=Mode.Base||session.HasBackup||desktop.Active;
+      if(mode!=Mode.Dynamic){known=saved.HasLocation;lat=saved.Latitude;lon=saved.Longitude;}
+      bool changesDesktop=mode!=Mode.Base||session.HasBackup||desktop.Active;
       BlackCurtain curtain=null;
       bool restoreSpotlight=false;
       Exception failure=null;
       var timing=System.Diagnostics.Stopwatch.StartNew();applyWindowsMs=applyPreviewMs=0;
       bool success=false;
       try{
-        if(!testPreview&&selectedMode!=Mode.Base&&WindowsLook.IsSpotlight&&
+        if(!testPreview&&mode!=Mode.Base&&WindowsLook.IsSpotlight&&
           !KotErrors.Confirm(Visible?this:null,"Windows Spotlight",
             "KOT переключит фон Windows на «Фото», чтобы применить оформление.",
             "После возврата в базовый режим включить Windows Spotlight можно в параметрах фона."))return;
-        restoreSpotlight=!testPreview&&selectedMode==Mode.Base&&session.OriginalWasSpotlight();
+        restoreSpotlight=!testPreview&&mode==Mode.Base&&session.OriginalWasSpotlight();
         curtain=!testPreview&&changesDesktop?BlackCurtain.Begin(5900,200,2450):null;
         activeCover=curtain;
         if(curtain!=null&&!curtain.IsCovering)throw new IOException("Не получилось подготовить чёрный переход. Оформление не изменилось.");
         if(changesDesktop&&!desktop.StopAndWait(1100))
           throw new IOException("Предыдущий живой фон ещё закрывается. Повтори через секунду.");
-        if(selectedMode==Mode.Base)SetShellDecor(false);
+        if(mode==Mode.Base)SetShellDecor(false);
         if(curtain!=null)curtain.Report(37);
-        session.Select(selectedMode,fixedLook,known,lat,lon,clock(),motion.Checked,selectedMode==Mode.Dynamic?location.Snapshot():null);
-        if(!testPreview)lockScreen.Observe(session.Config.Mode,session.Applied,app);
+        var input=mode==Mode.Dynamic?location.Snapshot():null;
+        var plan=DraftPlan();
+        if(mode==Mode.Dynamic){
+          phase=saved.Fixed;
+          plan.Single=saved.Scenes==null?null:saved.Scenes.Single;
+        }else if(saved.Scenes!=null)plan.Solar=saved.Scenes.Solar;
+        else plan.Solar=new string[4];
+        session.Select(mode,phase,known,lat,lon,clock(),location:input,scenes:plan);
+        if(!testPreview)lockScreen.Observe(session.Config.Mode,session.Applied,app,session.Config.Layers.Lock);
         applyWindowsMs=timing.ElapsedMilliseconds;
         if(curtain!=null)curtain.Report(74);
         tickFault=null;tickRetryAt=0;
 
         SyncLive();
         if(curtain!=null){desktop.WaitForLatest(850);liveAvailable=desktop.Active;curtain.Report(93);}
-        RefreshCurrent();Notice(CurrentStatus(),false);
+        previewSlot=-1;RefreshCurrent();Notice(CurrentStatus(),false);
         applyPreviewMs=timing.ElapsedMilliseconds;success=true;
-        if(!testPreview)Diagnostics.Info("LOOK_APPLIED",selectedMode+" "+(session.Applied.HasValue?session.Applied.Value.ToString():"original"));
+        if(!testPreview)Diagnostics.Info("LOOK_APPLIED",mode+" "+(session.Applied.HasValue?session.Applied.Value.ToString():"original"));
       }catch(Exception ex){
         failure=ex;
         if(!testPreview)Diagnostics.Error("LOOK_APPLY",ex);
@@ -703,11 +830,11 @@ namespace KOT {
           "Чтобы вернуть Windows Spotlight, открой параметры фона и выбери «Windows Spotlight».",null,true);
     }
     void Tick(){
-      if(session.Config.Mode!=Mode.Dynamic||activeCover!=null&&activeCover.IsCovering)return;
+      if(session.Config.Mode==Mode.Base||activeCover!=null&&activeCover.IsCovering)return;
       if(tickFault!=null&&unchecked(Environment.TickCount-tickRetryAt)<0)return;
       var now=clock();
-      var old=session.Applied;
-      bool changing=old!=session.Current(now);
+      bool changing=session.NeedsChange(now);
+      if(session.Config.Mode==Mode.Static&&!changing)return;
       BlackCurtain cover=null;
       bool success=false;
       try{
@@ -719,8 +846,8 @@ namespace KOT {
         if(changing){if(!desktop.StopAndWait(1100))throw new IOException("Предыдущий живой фон ещё закрывается.");}
         if(cover!=null)cover.Report(37);
         session.Tick(now);
-        if(!testPreview)lockScreen.Observe(session.Config.Mode,session.Applied,app);
-        if(old!=session.Applied)SyncLive();
+        if(!testPreview)lockScreen.Observe(session.Config.Mode,session.Applied,app,session.Config.Layers.Lock);
+        if(changing)SyncLive();
         if(cover!=null){cover.Report(74);desktop.WaitForLatest(850);liveAvailable=desktop.Active;}
         success=true;
         if(tickFault!=null){tickFault=null;tickRetryAt=0;Notice(CurrentStatus(),false);}
@@ -738,25 +865,37 @@ namespace KOT {
     void RefreshMonitorWallpapers(){
       if(activeCover!=null&&activeCover.IsCovering)return;
       string current=LiveDesktop.DisplaySignature();
-      if(current==displaySignature)return;
-      if(session.Config.Mode!=Mode.Base&&session.HasBackup){
-        try{WindowsLook.RefreshArt(app);}
-        catch(Exception ex){Diagnostics.Error("DISPLAY_REFRESH",ex);return;} // The display may still be reconnecting.
-      }
+      if(current==null||current==displaySignature)return;
+      try{
+        var displays=WindowsLook.Displays();
+        ClearThumbnails();primary=displays[0];
+        var ids=new System.Collections.Generic.HashSet<string>(displays.ConvertAll(d=>d.Id),StringComparer.OrdinalIgnoreCase);
+        var added=new System.Collections.Generic.HashSet<string>(ids,StringComparer.OrdinalIgnoreCase);
+        if(displayIds==null)added.Clear();else added.ExceptWith(displayIds);
+        if(session.Config.Mode!=Mode.Base&&session.HasBackup){
+          WindowsLook.RefreshArt(app,session.Config.Layers.Desktop,session.Applied??session.Current(clock()),added,session.RememberMonitor);
+          WindowsLook.TrimFrames(session.OriginalMonitorPaths());
+          if(displaySignature!=null&&session.Config.Mode==Mode.Static)
+            lockScreen.ObserveStaticStartup(app,WindowsLook.ReadDesktop().Path,session.Config.Layers.Lock);
+        }
+        displayIds=ids;
+      }catch(Exception ex){Diagnostics.Error("DISPLAY_REFRESH",ex);return;}
       displaySignature=current;
     }
     void SyncLive(){
-      liveWanted=session.HasBackup&&session.Config.Mode!=Mode.Base&&!session.Config.ReduceMotion;
+      var style=session.Config.Layers.Desktop;
+      bool ambient=!session.Config.ReduceMotion;
+      Phase phase=session.Applied??session.Current(clock());
+      liveWanted=session.HasBackup&&session.Config.Mode!=Mode.Base&&session.Available(phase,style)&&(ambient||style.Ring&&(style.RingOpacity>0||style.ShadeOpacity>0));
       if(!liveWanted){desktop.Stop();liveAvailable=false;livePendingAt=null;liveFaultShown=false;return;}
       if(!livePendingAt.HasValue)livePendingAt=Environment.TickCount;
-      Phase phase=session.Applied??session.Current(clock());
       bool prior=liveAvailable;
       string oldStatus=CurrentStatus();
       // Once Select/Tick succeeds, the session knows the exact scene. Reading it back
       // from Explorer at this point can still return the previous image.
       liveAvailable=session.Applied.HasValue
-        ?desktop.Start(Looks.ImagePath(app,phase),phase)
-        :desktop.StartConfigured(app,phase);
+        ?desktop.Start(Looks.ImagePath(app,phase),phase,true,true,style,ambient)
+        :desktop.StartConfigured(app,phase,style,ambient);
       if(prior!=liveAvailable&&status.Text==oldStatus)Notice(CurrentStatus(),false);
     }
     void CheckLive(){
@@ -794,9 +933,9 @@ namespace KOT {
     }
     string CurrentStatus(){
       Mode m=session.Config.Mode;
-      if(m==Mode.Base)return session.HasBackup?"Есть сохранённый исходный вид.":"Базовый режим • KOT не меняет Windows.";
+      if(m==Mode.Base)return session.HasBackup?"Есть сохранённый исходный вид.":"Исходный вид Windows";
       Phase phase=session.Applied??session.Current(clock());
-      return (m==Mode.Dynamic?"По солнцу":"Статический режим")+"  •  "+Looks.Names[(int)phase]+(m==Mode.Dynamic?"  •  работает в трее":"")+(liveWanted?(liveAvailable?"  •  живые обои":"  •  статичный резерв"):"");
+      return (m==Mode.Dynamic?"По солнцу":"Статический режим")+"  •  "+Looks.PictureLabel(session.Config.Scenes==null?Looks.Pictures[(int)phase]:session.Config.Scenes.Active)+(liveWanted?(liveAvailable?"  •  живые обои":"  •  статичный резерв"):"");
     }
     void Notice(string text,bool error){status.Text=text;status.ForeColor=UiPalette.Map(error?Color.FromArgb(255,130,176):Muted);}
   }

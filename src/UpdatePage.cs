@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -18,7 +18,7 @@ namespace KOT {
     readonly Action<string> launchUpdate;
     readonly Panel content=new UpdateSurface(),card=new UpdateSurface(),line=new Panel();
     readonly Color chipInk=Color.FromArgb(167,231,222),chipBg=Color.FromArgb(27,57,60);
-    readonly Label title,version,explanation,status,last,result,transfer,badge;
+    readonly Label title,version,status,last,result,transfer,badge;
     readonly CheckBox automatic=new KotCheckBox();
     readonly Button check,notes,later,install;
     readonly Timer timer=new Timer();
@@ -44,11 +44,14 @@ namespace KOT {
       badge.Name="ReleaseBadge";badge.BackColor=MainForm.Bg;badge.TextAlign=ContentAlignment.MiddleCenter;
       line.BackColor=Color.FromArgb(66,48,93);
       version=Label("Установлена версия "+ReleaseInfo.Version,MainForm.Ink);version.Name="InstalledVersion";
+#if KOT_UPDATE_BRIDGE
+      automatic.Visible=false;
+#endif
       automatic.Name="AutoCheckUpdates";automatic.Text="Проверять обновления автоматически";automatic.ForeColor=MainForm.Ink;
-      explanation=Label("Установка только после подтверждения.",MainForm.Muted);
+      automatic.AccessibleDescription="Установка только после подтверждения.";
       check=MainForm.ActionButton("Проверить обновления",MainForm.Acid,MainForm.Bg);check.Name="CheckForUpdates";
       status=Label("",MainForm.Muted);status.Name="UpdateStatus";
-      last=Label("Последняя проверка: ещё не выполнялась",MainForm.Muted);
+      last=Label("",MainForm.Muted);
       result=Label("",MainForm.Ink,15,true);result.Name="OfferTitle";
       transfer=Label("",MainForm.Muted);transfer.Name="OfferDetails";
       notes=MainForm.ActionButton("Что нового",MainForm.Panel,MainForm.Ink);
@@ -58,12 +61,12 @@ namespace KOT {
       card.Name="UpdateOffer";card.BackColor=Color.FromArgb(35,24,55);
       card.Controls.AddRange(new Control[]{result,transfer,install,notes,later});
       content.Name="UpdatesCard";
-      content.Controls.AddRange(new Control[]{title,version,badge,line,automatic,explanation,check,status,last,card});
+      content.Controls.AddRange(new Control[]{title,version,badge,line,automatic,check,status,last,card});
       Controls.Add(content);
       Resize+=(s,e)=>Arrange();
       check.Click+=async (s,e)=>await CheckNow(true);
       install.Click+=async (s,e)=>await Install();
-      later.Click+=(s,e)=>{offer=null;SetState("Установку можно предложить снова при следующей проверке.",false);};
+      later.Click+=(s,e)=>{offer=null;SetState("",false);};
       notes.Click+=(s,e)=>{
         if(offer==null)return;
         try{using(Process.Start(new ProcessStartInfo(offer.Notes){UseShellExecute=true})){}}
@@ -105,13 +108,12 @@ namespace KOT {
       int start=narrow?130:102;
       line.SetBounds(pad,P(start),inner,1);
       automatic.SetBounds(pad,P(start+13),inner,P(narrow?48:33));
-      explanation.SetBounds(pad+P(20),P(start+(narrow?60:46)),Math.Max(1,inner-P(20)),P(narrow?44:25));
-      int actionY=start+(narrow?113:82),actionWidth=Math.Min(inner,P(226));
+      int actionY=start+(narrow?74:60),actionWidth=Math.Min(inner,P(226));
       check.SetBounds(pad,P(actionY),actionWidth,P(40));
       last.SetBounds(compact?pad:pad+actionWidth+P(16),P(compact?actionY+47:actionY),
         compact?inner:Math.Max(1,inner-actionWidth-P(16)),P(compact?34:40));
       bool hasStatus=!String.IsNullOrWhiteSpace(status.Text);
-      int groupBottom=P(compact?actionY+81:actionY+40);
+      int groupBottom=P(compact&&last.Text.Length>0?actionY+81:actionY+40);
       int statusY=groupBottom+P(14);
       int statusHeight=hasStatus?Math.Max(P(30),TextRenderer.MeasureText(status.Text,status.Font,
         new Size(inner,Int32.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPadding).Height+P(8)):0;
@@ -157,7 +159,7 @@ namespace KOT {
     }
     void SetState(string message,bool error){
       SetStatus(message,error);
-      last.Text=lastCheck==DateTime.MinValue?"Последняя проверка: ещё не выполнялась":
+      last.Text=lastCheck==DateTime.MinValue?"":
         "Последняя проверка: "+lastCheck.ToLocalTime().ToString("dd.MM.yyyy HH:mm",CultureInfo.InvariantCulture);
       card.Visible=offer!=null;
       bool canInstall=offer!=null&&offer.Manifest!=null;
@@ -167,7 +169,7 @@ namespace KOT {
       if(offer!=null){
         result.Text="Доступна версия "+offer.Tag.Substring(1);
         transfer.Text=offer.Manifest==null?"Для этого релиза доступна ручная установка с GitHub.":
-          "Будут скачаны только изменившиеся файлы.\nОбъём загрузки: "+SizeText(offer.Bytes);
+          "Объём загрузки: "+SizeText(offer.Bytes);
       }
       Arrange();
     }
@@ -195,6 +197,9 @@ namespace KOT {
       try{
         var found=await Task.Run(findUpdate);
         if(closed)return;
+#if KOT_UPDATE_BRIDGE
+        if(found==null)throw new IOException("Не удалось найти пакет для завершения обновления. Повтори проверку или установи ZIP из GitHub.");
+#endif
         offer=found;lastCheck=DateTime.UtcNow;nextCheck=lastCheck.AddDays(1);
         if(!manual&&offer!=null&&announced!=offer.Tag){announced=offer.Tag;announce("Доступна версия "+offer.Tag.Substring(1)+". Открой вкладку «Обновления».");}
         SetState(offer==null?"Установлена актуальная версия.":"",false);

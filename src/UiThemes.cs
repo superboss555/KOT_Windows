@@ -260,19 +260,18 @@ namespace KOT {
   internal sealed class ThemePage:Panel {
     readonly ThemeChoice[] buttons=new ThemeChoice[UiPalette.All.Length];
     readonly TableLayoutPanel card;
-    readonly Label title,explanation;
+    readonly Label title;
     int dpi=96;
     internal ThemePage(Action<UiPalette> change){
       Name="ThemesPage";Dock=DockStyle.Fill;BackColor=MainForm.Bg;AutoScroll=true;
-      card=new TableLayoutPanel{Dock=DockStyle.None,ColumnCount=1,RowCount=7,BackColor=MainForm.Panel,Name="ThemeChoices"};
+      card=new TableLayoutPanel{Dock=DockStyle.None,ColumnCount=1,RowCount=buttons.Length+1,BackColor=MainForm.Panel,Name="ThemeChoices"};
       card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
       title=MainForm.LabelFor("Темы приложения",MainForm.Ink);title.Font=new Font("Segoe UI",19,FontStyle.Bold);
-      explanation=MainForm.LabelFor("Тема меняет только интерфейс KOT. Рабочий стол и обои остаются прежними.",MainForm.Muted);
-      card.Controls.Add(title,0,0);card.Controls.Add(explanation,0,1);
+      card.Controls.Add(title,0,0);
       for(int i=0;i<buttons.Length;i++){
         var palette=UiPalette.All[i];var button=buttons[i]=new ThemeChoice(palette);
         button.Click+=(s,e)=>change(palette);
-        card.Controls.Add(button,0,i+2);
+        card.Controls.Add(button,0,i+1);
       }
       Controls.Add(card);Resize+=(s,e)=>Arrange();
     }
@@ -288,9 +287,8 @@ namespace KOT {
       card.Padding=new Padding(P(14));
       card.RowStyles.Clear();
       card.RowStyles.Add(new RowStyle(SizeType.Absolute,P(45)));
-      card.RowStyles.Add(new RowStyle(SizeType.Absolute,P(width<P(420)?48:36)));
-      for(int i=0;i<buttons.Length;i++)card.RowStyles.Add(new RowStyle(SizeType.Absolute,P(58)));
-      int height=P(28)+P(45)+P(width<P(420)?48:36)+buttons.Length*P(58);
+      for(int i=0;i<buttons.Length;i++)card.RowStyles.Add(new RowStyle(SizeType.Absolute,P(48)));
+      int height=P(28)+P(45)+buttons.Length*P(48);
       card.SetBounds(Math.Max(0,(Width-width)/2),P(20)+AutoScrollPosition.Y,width,height);
       AutoScrollMinSize=new Size(0,height+P(36));
       KotGeometry.ClipPanel(card,P(15));
@@ -317,13 +315,10 @@ namespace KOT {
         using(var edge=new Pen(selected||hover?here.Accent:here.Edge,KotGeometry.Stroke(g,selected)))g.DrawPolygon(edge,shape);
         int x=KotGeometry.Cut(g,13),chip=KotGeometry.Cut(g,16),right=Width-KotGeometry.Cut(g,11);
         int reserve=Width>265?(chip+4)*3:0;
-        int lines=Font.Height+1;
         using(var bold=new Font(Font,FontStyle.Bold)){
-          TextRenderer.DrawText(g,palette.Name,bold,new Rectangle(x,Height/2-lines,Math.Max(1,right-x-reserve),lines),here.Text,
+          TextRenderer.DrawText(g,palette.Name,bold,new Rectangle(x,0,Math.Max(1,right-x-reserve),Height),here.Text,
             TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
         }
-        TextRenderer.DrawText(g,palette.Caption,Font,new Rectangle(x,Height/2,Math.Max(1,right-x-reserve),lines),here.Muted,
-          TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis|TextFormatFlags.VerticalCenter);
         if(reserve>0){
           foreach(var color in new[]{palette.Poster,palette.Poster==palette.Accent?palette.Surface:palette.Accent,palette.Signal}){
             using(var ink=new SolidBrush(color))g.FillRectangle(ink,right-chip,Height/2-chip/2,chip,chip);
